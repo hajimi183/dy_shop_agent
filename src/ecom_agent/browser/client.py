@@ -19,6 +19,7 @@ async def run_action(*, shop_id: str, action: str, payload: dict[str, Any]) -> d
     async with httpx.AsyncClient(
         base_url=browser_settings.worker_url,
         timeout=browser_settings.request_timeout_seconds,
+        trust_env=False,  # Worker 调用不走系统代理，避免 127.0.0.1 被代理劫持
     ) as client:
         response = await client.post(
             "/v1/actions",
@@ -34,8 +35,10 @@ async def run_action(*, shop_id: str, action: str, payload: dict[str, Any]) -> d
                 "action": action,
                 "login_required": True,
                 "message": (
-                    f"{message}；请调用 shop_login 工具获取登录二维码，"
-                    "扫码登录后再重试刚才的动作"
+                    f"{message}；服务器上的抖店浏览器当前未登录。"
+                    "请先询问用户是否要扫码登录；用户同意后调用 shop_login 工具获取二维码地址，"
+                    "用户用手机抖音扫码登录服务器浏览器后，再重试刚才的动作。"
+                    "不要让用户自己打开抖店后台或用自己设备登录，那不会改变服务器上的登录态。"
                 ),
             }
         raise BrowserActionError(

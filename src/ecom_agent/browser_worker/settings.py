@@ -10,6 +10,15 @@ class WorkerSettings(BaseSettingsWithEnv):
     create_url: str = "https://fxg.jinritemai.com/ffa/g/create"
     draft_url: str = "https://fxg.jinritemai.com/ffa/g/draft"
     product_list_url: str = "https://fxg.jinritemai.com/ffa/g/list"
+    pending_review_list_url: str = (
+        "https://fxg.jinritemai.com/ffa/g/list?sov_goodsType=0&tab=releaseRecord_in_progress"
+    )
+    rejected_list_url: str = (
+        "https://fxg.jinritemai.com/ffa/g/list?tab=releaseRecord_fail"
+    )
+    banned_list_url: str = (
+        "https://fxg.jinritemai.com/ffa/g/list?sov_draft_status=0&sov_goodsType=0&tab=forbidden"
+    )
     profile_dir: Path = Path.home() / ".ecom_agent" / "browser-profile"
     qr_image_path: Path = Path("artifacts") / "login-qr.png"
     channel: str | None = "msedge"

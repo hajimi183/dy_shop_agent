@@ -38,7 +38,11 @@ class BrowserActions:
             "browser.fill": self.browser_fill,
             "shop.snapshot": self.shop_snapshot,
             "shop.login": self.shop_login,
+            "shop.logout": self.shop_logout,
             "listing.status": self.listing_status,
+            "listing.pending_review": self.listing_pending_review,
+            "listing.rejected": self.listing_rejected,
+            "listing.banned": self.listing_banned,
             "listing.create": self.listing_create,
             "listing.update": self.listing_update,
             "listing.publish": self.listing_publish,
@@ -91,8 +95,21 @@ class BrowserActions:
         await self.session.open(self.settings.product_list_url)
         await self.session.ensure_authenticated()
         snapshot = await self.session.snapshot()
-        labels = {"on_shelf": "在售", "pending_review": "待审核", "rejected": "驳回"}
-        counts = {key: self._extract_count(snapshot["text"], label) for key, label in labels.items()}
+        labels = {
+            "banned": ("已封禁",),
+            "pending_review": ("审核中", "待审核"),
+            "rejected": ("审核驳回", "已驳回"),
+        }
+        counts = {}
+        for key, candidates in labels.items():
+            counts[key] = next(
+                (
+                    value
+                    for label in candidates
+                    if (value := self._extract_count(snapshot["text"], label)) is not None
+                ),
+                None,
+            )
         return {
             "shop_id": shop_id,
             "authenticated": True,
@@ -113,6 +130,13 @@ class BrowserActions:
             "message": "请打开二维码地址用手机扫码登录，登录成功后重试刚才的动作",
         }
 
+    async def shop_logout(self, payload: dict[str, Any]) -> dict[str, Any]:
+        await self.session.logout()
+        return {
+            "authenticated": False,
+            "message": "已注销服务器浏览器登录态，下次操作需要重新扫码登录",
+        }
+
     async def listing_status(self, payload: dict[str, Any]) -> dict[str, Any]:
         external_sku = self._required_string(payload, "external_sku")
         rows = await self._open_and_search(external_sku)
@@ -123,6 +147,243 @@ class BrowserActions:
             "match_count": len(matches),
             "matches": matches,
         }
+
+    async def listing_pending_review(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return await self._listing_review_list(
+            self.settings.pending_review_list_url, "审核中", payload
+        )
+
+    async def listing_rejected(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return await self._listing_review_list(
+            self.settings.rejected_list_url, "审核驳回", payload
+        )
+
+    async def listing_banned(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return await self._listing_review_list(
+            self.settings.banned_list_url, "已封禁", payload
+        )
+
+    async def _listing_review_list(
+        self, url: str, status_label: str, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        max_pages = payload.get("max_pages", 50)
+        if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1:
+            raise ActionError("max_pages 必须是正整数")
+        max_pages = min(max_pages, 200)
+
+        page = await self.session.open(url)
+        await self.session.ensure_authenticated()
+        try:
+            await page.wait_for_function(
+                """() => {
+                    const table = document.querySelector('table');
+                    if (!table) return false;
+                    if (table.classList.contains('ecom-g-table-empty')) return true;
+                    if (document.querySelectorAll(
+                        'table tbody tr.ecom-g-table-row td.ecom-g-table-cell'
+                    ).length > 0) return true;
+                    return /暂无数据|未找到符合条件的商品|共\\s*0\\s*条/.test(
+                        document.body.innerText || ''
+                    );
+                }""",
+                timeout=15_000,
+            )
+        except PlaywrightTimeoutError:
+            raise ActionError(f"{status_label}列表加载超时，未读取到表格") from None
+
+        items: list[dict[str, Any]] = []
+        headers: list[str] = []
+        total: int | None = None
+        pages_read = 0
+        complete = False
+
+        for page_index in range(1, max_pages + 1):
+            pages_read = page_index
+            page_headers, page_items, is_empty = await self._read_review_page(page)
+            if page_headers:
+                headers = page_headers
+            for item in page_items:
+                if not item.get("status"):
+                    item["status"] = status_label
+            items.extend(page_items)
+
+            total_text = ""
+            total_locator = page.locator(".ecom-g-pagination-total-text")
+            if await total_locator.count():
+                total_text = await total_locator.first.inner_text()
+            total_match = re.search(r"共\s*(\d+)\s*件", total_text)
+            if total_match:
+                total = int(total_match.group(1))
+            elif is_empty:
+                total = 0
+
+            if is_empty or not page_items:
+                complete = True
+                break
+
+            next_button = page.locator(".ecom-g-pagination-next")
+            if await next_button.count() == 0:
+                complete = True
+                break
+            next_button = next_button.first
+            class_name = await next_button.get_attribute("class") or ""
+            if "ecom-g-pagination-disabled" in class_name:
+                complete = True
+                break
+
+            old_first_id = (
+                page_items[0]["platform_item_id"]
+                if page_items and page_items[0].get("platform_item_id")
+                else None
+            )
+            next_page = page_index + 1
+            await next_button.click()
+            try:
+                await page.wait_for_function(
+                    """({ nextPage, oldFirstId }) => {
+                        const active = document.querySelector('.ecom-g-pagination-item-active');
+                        if (!active || active.innerText.trim() !== String(nextPage)) return false;
+                        const rows = Array.from(
+                            document.querySelectorAll('table tbody tr.ecom-g-table-row')
+                        );
+                        if (!rows.length) return false;
+                        if (!oldFirstId) return true;
+                        return !(rows[0].innerText || '').includes(oldFirstId);
+                    }""",
+                    arg={"nextPage": next_page, "oldFirstId": old_first_id},
+                    timeout=15_000,
+                )
+            except PlaywrightTimeoutError:
+                raise ActionError(
+                    f"翻到第 {next_page} 页超时，已读取前 {pages_read} 页"
+                ) from None
+
+        if total is None and complete:
+            total = len(items)
+        message = (
+            f"暂无{status_label}商品"
+            if not items
+            else f"共 {len(items)} 条{status_label}商品"
+        )
+        if not complete:
+            message += "（达到页数上限，可能还有更多）"
+        return {
+            "url": page.url,
+            "status_label": status_label,
+            "headers": headers,
+            "total": total,
+            "count": len(items),
+            "pages_read": pages_read,
+            "complete": complete,
+            "message": message,
+            "items": items,
+        }
+
+    async def _read_review_page(
+        self, page: Page
+    ) -> tuple[list[str], list[dict[str, Any]], bool]:
+        raw = await page.evaluate(
+            """() => {
+                const table = document.querySelector('table');
+                const headers = table
+                    ? Array.from(table.querySelectorAll('thead th, thead td')).map(
+                        el => (el.innerText || '').replace(/\\s+/g, ' ').trim()
+                    )
+                    : [];
+                const rows = Array.from(
+                    document.querySelectorAll('table tbody tr.ecom-g-table-row')
+                ).map(row => Array.from(
+                    row.querySelectorAll('td.ecom-g-table-cell')
+                ).map(cell => ({
+                    text: (cell.innerText || '').replace(/\\s+/g, ' ').trim(),
+                    links: Array.from(cell.querySelectorAll('a[href]')).map(a => ({
+                        text: (a.innerText || '').trim(),
+                        href: a.href || a.getAttribute('href')
+                    })),
+                    images: Array.from(cell.querySelectorAll('img')).map(
+                        img => img.getAttribute('src') || img.src
+                    )
+                })));
+                const bodyText = document.body.innerText || '';
+                const empty = !!document.querySelector('table.ecom-g-table-empty')
+                    || /暂无数据|未找到符合条件的商品/.test(bodyText);
+                return {headers, rows, empty};
+            }"""
+        )
+        headers = raw["headers"]
+        is_empty = bool(raw["empty"])
+
+        def column_index(*keywords: str) -> int | None:
+            for idx, header in enumerate(headers):
+                if any(keyword in header for keyword in keywords):
+                    return idx
+            return None
+
+        info_index = column_index("商品信息")
+        status_index = column_index("审核状态", "商品状态", "状态")
+        reason_index = column_index("驳回原因", "下架原因", "封禁原因", "违规原因")
+        submitted_index = column_index("送审时间")
+        rejected_index = column_index("驳回时间")
+        off_shelf_index = column_index("下架时间")
+        price_index = column_index("价格")
+        stock_index = column_index("总库存", "库存")
+        sales_index = column_index("总销量", "销量")
+        quality_index = column_index("质量分")
+
+        items = []
+        for cells in raw["rows"]:
+            if not cells:
+                continue
+
+            def cell_text(index: int | None) -> str:
+                if index is None or index >= len(cells):
+                    return ""
+                return cells[index]["text"]
+
+            info_text = cell_text(info_index if info_index is not None else 0)
+            id_match = re.search(r"ID\s*[:：]\s*(\d+)", info_text)
+            title = info_text[: id_match.start()].strip() if id_match else info_text
+            image_url = (
+                cells[info_index if info_index is not None else 0]["images"][0]
+                if (info_index if info_index is not None else 0) < len(cells)
+                and cells[info_index if info_index is not None else 0]["images"]
+                else None
+            )
+            if image_url and image_url.startswith("//"):
+                image_url = f"https:{image_url}"
+
+            item: dict[str, Any] = {
+                "platform_item_id": id_match.group(1) if id_match else None,
+                "title": title or None,
+                "image_url": image_url,
+                "status": cell_text(status_index) or None,
+            }
+            if reason_index is not None:
+                item["rejection_reason"] = cell_text(reason_index) or None
+                item["rule_links"] = (
+                    [link["href"] for link in cells[reason_index]["links"]]
+                    if reason_index < len(cells)
+                    else []
+                )
+            if submitted_index is not None:
+                item["submitted_at"] = cell_text(submitted_index) or None
+            if rejected_index is not None:
+                item["rejected_at"] = cell_text(rejected_index) or None
+            if off_shelf_index is not None:
+                item["off_shelf_at"] = cell_text(off_shelf_index) or None
+            if price_index is not None:
+                item["price"] = cell_text(price_index) or None
+            if stock_index is not None:
+                item["total_stock"] = cell_text(stock_index) or None
+            if sales_index is not None:
+                item["total_sales"] = cell_text(sales_index) or None
+            if quality_index is not None:
+                item["quality_score"] = cell_text(quality_index) or None
+            items.append(item)
+
+        if not items:
+            is_empty = True
+        return headers, items, is_empty
 
     async def listing_create(self, payload: dict[str, Any]) -> dict[str, Any]:
         self._validate_draft(payload)

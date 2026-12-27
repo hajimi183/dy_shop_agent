@@ -1,3 +1,4 @@
+import shutil
 import time
 from urllib.parse import urlencode, urlparse
 
@@ -177,3 +178,9 @@ class BrowserSession:
         if self._playwright is not None:
             await self._playwright.stop()
             self._playwright = None
+
+    async def logout(self) -> None:
+        """注销登录态：关闭浏览器并删除持久化 profile，清除 Cookie 与本地存储。"""
+        await self._reset()
+        shutil.rmtree(self.settings.profile_dir, ignore_errors=True)
+        self.settings.qr_image_path.unlink(missing_ok=True)

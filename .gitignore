@@ -2,6 +2,7 @@
 .venv/
 .langgraph_api/
 .browser-profile/
+.browser-profile.bak/
 __pycache__/
 *.py[cod]
 .pytest_cache/
