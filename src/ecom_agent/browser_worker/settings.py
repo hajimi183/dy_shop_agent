@@ -10,6 +10,7 @@ class WorkerSettings(BaseSettingsWithEnv):
     create_url: str = "https://fxg.jinritemai.com/ffa/g/create"
     draft_url: str = "https://fxg.jinritemai.com/ffa/g/draft"
     product_list_url: str = "https://fxg.jinritemai.com/ffa/g/list"
+    all_list_url: str = "https://fxg.jinritemai.com/ffa/g/list?tab=all"
     pending_review_list_url: str = (
         "https://fxg.jinritemai.com/ffa/g/list?sov_goodsType=0&tab=releaseRecord_in_progress"
     )

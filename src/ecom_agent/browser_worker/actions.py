@@ -36,6 +36,7 @@ class BrowserActions:
             "browser.snapshot": self.browser_snapshot,
             "browser.click": self.browser_click,
             "browser.fill": self.browser_fill,
+            "browser.inspect": self.browser_inspect,
             "shop.snapshot": self.shop_snapshot,
             "shop.login": self.shop_login,
             "shop.logout": self.shop_logout,
@@ -68,6 +69,117 @@ class BrowserActions:
 
     async def browser_snapshot(self, payload: dict[str, Any]) -> dict[str, Any]:
         return await self.session.snapshot()
+
+    async def browser_inspect(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """只读查看当前或指定页面结构（表头、行、按钮、输入框、弹窗），不点击、不提交。"""
+        url = payload.get("url")
+        if url is not None:
+            if not isinstance(url, str) or urlparse(url).scheme not in {"http", "https"}:
+                raise ActionError("browser.inspect 的 url 必须是 http 或 https 地址")
+            page = await self.session.open(url)
+            await page.wait_for_timeout(1500)
+        else:
+            page = await self.session.get_page()
+        include_html = payload.get("include_html") is True
+        max_rows = payload.get("max_rows", 20)
+        if isinstance(max_rows, bool) or not isinstance(max_rows, int) or max_rows < 1:
+            raise ActionError("max_rows 必须是正整数")
+        max_rows = min(max_rows, 100)
+        return await page.evaluate(
+            """({ includeHtml, maxRows }) => {
+                const compact = el => (el.innerText || '').replace(/\\s+/g, ' ').trim();
+                const visible = el => {
+                    const r = el.getBoundingClientRect();
+                    const s = getComputedStyle(el);
+                    return r.width > 0 && r.height > 0
+                        && s.display !== 'none' && s.visibility !== 'hidden' && s.opacity !== '0';
+                };
+                const elementInfo = el => {
+                    const info = {
+                        tag: el.tagName,
+                        cls: String(el.className || '').slice(0, 160),
+                        text: compact(el).slice(0, 80),
+                    };
+                    if (includeHtml) info.html = el.outerHTML.slice(0, 400);
+                    return info;
+                };
+                const headers = Array.from(
+                    document.querySelectorAll('table thead th, table thead td')
+                ).map(compact);
+                const rowEls = Array.from(
+                    document.querySelectorAll('table tbody tr.ecom-g-table-row')
+                );
+                const rows = rowEls.slice(0, maxRows).map(row => ({
+                    text: compact(row).slice(0, 500),
+                    clickables: Array.from(row.querySelectorAll('button, a, [role=button]'))
+                        .filter(visible)
+                        .filter(el => compact(el).length > 0)
+                        .map(elementInfo)
+                        .slice(0, 30),
+                }));
+                const inputs = Array.from(document.querySelectorAll('input, textarea'))
+                    .filter(visible)
+                    .map(el => ({
+                        tag: el.tagName,
+                        type: el.type || '',
+                        placeholder: el.placeholder || '',
+                        cls: String(el.className || '').slice(0, 120),
+                    }))
+                    .slice(0, 30);
+                const buttons = Array.from(
+                    document.querySelectorAll('button, [role=button], a')
+                )
+                    .filter(visible)
+                    .filter(el => {
+                        const t = compact(el);
+                        return t.length > 0 && t.length <= 20;
+                    })
+                    .filter(el => !el.closest('table tbody tr.ecom-g-table-row'))
+                    .map(elementInfo)
+                    .slice(0, 60);
+                const dialogs = Array.from(
+                    document.querySelectorAll('[role=dialog], [class*=modal], [class*=Modal]')
+                )
+                    .filter(visible)
+                    .filter(el => {
+                        const r = el.getBoundingClientRect();
+                        return r.width >= 120 && r.height >= 60;
+                    })
+                    .map(el => {
+                        const info = {
+                            tag: el.tagName,
+                            cls: String(el.className || '').slice(0, 200),
+                            text: compact(el).slice(0, 500),
+                            buttons: Array.from(el.querySelectorAll('button, [role=button], a'))
+                                .filter(visible)
+                                .map(elementInfo)
+                                .slice(0, 20),
+                        };
+                        if (includeHtml) info.html = el.outerHTML.slice(0, 8000);
+                        return info;
+                    })
+                    .slice(0, 6);
+                const totalEl = document.querySelector('.ecom-g-pagination-total-text');
+                const activeEl = document.querySelector('.ecom-g-pagination-item-active');
+                return {
+                    url: location.href,
+                    title: document.title,
+                    headers,
+                    row_count: rowEls.length,
+                    rows,
+                    inputs,
+                    buttons,
+                    dialogs,
+                    pagination: {
+                        total_text: totalEl ? compact(totalEl) : null,
+                        active_page: activeEl ? compact(activeEl) : null,
+                    },
+                    body_text_head: compact(document.body).slice(0, 500),
+                };
+            }""",
+            {"includeHtml": include_html, "maxRows": max_rows},
+        )
+
 
     async def browser_click(self, payload: dict[str, Any]) -> dict[str, Any]:
         selector = self._required_string(payload, "selector")
@@ -405,12 +517,16 @@ class BrowserActions:
             platform_item_id,
             action_names=("提交审核", "发布"),
             success_markers=("审核中", "待审核"),
+            confirm_names=("确认提交", "提交审核", "确定", "确认"),
         )
 
     async def listing_off_shelf(self, payload: dict[str, Any]) -> dict[str, Any]:
         self._require_confirm(payload)
         return await self._change_batch(
-            payload, action_names=("下架",), success_markers=("已下架",)
+            payload,
+            action_names=("下架",),
+            success_markers=("已下架",),
+            confirm_names=("仍要下架", "立即下架", "确认下架", "确定", "确认"),
         )
 
     async def listing_on_shelf(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -418,7 +534,8 @@ class BrowserActions:
         return await self._change_batch(
             payload,
             action_names=("上架",),
-            success_markers=("出售中", "在售"),
+            success_markers=("售卖中", "出售中", "在售"),
+            confirm_names=("立即上架", "确认上架", "确定", "确认"),
         )
 
     async def _change_batch(
@@ -427,6 +544,7 @@ class BrowserActions:
         *,
         action_names: tuple[str, ...],
         success_markers: tuple[str, ...],
+        confirm_names: tuple[str, ...],
     ) -> dict[str, Any]:
         raw_ids = payload.get("platform_item_ids")
         if not isinstance(raw_ids, list) or not raw_ids or not all(
@@ -464,6 +582,7 @@ class BrowserActions:
                     item_id,
                     action_names=action_names,
                     success_markers=success_markers,
+                    confirm_names=confirm_names,
                 )
             except ActionError as exc:
                 results.append(
@@ -514,6 +633,7 @@ class BrowserActions:
         *,
         action_names: tuple[str, ...],
         success_markers: tuple[str, ...],
+        confirm_names: tuple[str, ...],
     ) -> dict[str, Any]:
         rows = await self._open_and_search(platform_item_id)
         if len(rows) != 1:
@@ -523,7 +643,7 @@ class BrowserActions:
         row = rows[0]
         action = await self._row_action(row, action_names)
         await action.click()
-        await self._confirm_dialog(page=row.page)
+        await self._confirm_dialog(row.page, confirm_names)
         verified = await self._wait_for_row_markers(
             row.page, platform_item_id, success_markers
         )
@@ -540,7 +660,7 @@ class BrowserActions:
         }
 
     async def _open_and_search(self, query: str) -> list[Locator]:
-        page = await self.session.open(self.settings.product_list_url)
+        page = await self.session.open(self.settings.all_list_url)
         await self.session.ensure_authenticated()
         search = await self._visible_single(
             page.locator(
@@ -556,7 +676,11 @@ class BrowserActions:
         try:
             await rows.first.wait_for(state="visible", timeout=self.settings.timeout_ms)
         except PlaywrightTimeoutError:
-            empty = page.get_by_text(re.compile("暂无数据|没有找到|无相关商品|共\\s*0\\s*条"))
+            empty = page.get_by_text(
+                re.compile(
+                    "暂无数据|没有找到|无相关商品|未找到符合条件的商品|共\\s*0\\s*条"
+                )
+            )
             if await empty.count() and await empty.first.is_visible():
                 return []
             raise ActionError(
@@ -566,8 +690,9 @@ class BrowserActions:
 
     async def _read_listing_row(self, row: Locator) -> dict[str, Any]:
         text = (await row.inner_text()).strip()
-        item_match = re.search(r"(?:商品\s*ID|商品ID)\s*[:：]?\s*(\d{5,})", text)
+        item_match = re.search(r"(?:商品\s*)?ID\s*[:：]\s*(\d{5,})", text)
         statuses = (
+            "售卖中",
             "出售中",
             "在售",
             "已下架",
@@ -575,6 +700,8 @@ class BrowserActions:
             "待审核",
             "审核驳回",
             "已驳回",
+            "已封禁",
+            "审核通过",
             "草稿",
         )
         status = next((value for value in statuses if value in text), None)
@@ -589,21 +716,29 @@ class BrowserActions:
             "text": text[:2000],
         }
 
-    async def _confirm_dialog(self, page: Page) -> None:
+    async def _confirm_dialog(
+        self, page: Page, confirm_names: tuple[str, ...]
+    ) -> None:
         dialogs = page.get_by_role("dialog")
-        visible = [
-            dialogs.nth(index)
-            for index in range(await dialogs.count())
-            if await dialogs.nth(index).is_visible()
-        ]
+        visible = []
+        for _ in range(10):
+            visible = [
+                dialogs.nth(index)
+                for index in range(await dialogs.count())
+                if await dialogs.nth(index).is_visible()
+            ]
+            if visible:
+                break
+            await page.wait_for_timeout(500)
         if not visible:
             return
         if len(visible) != 1:
             raise ActionError("操作后出现多个确认弹窗，未继续点击")
+        names = "|".join(re.escape(name) for name in confirm_names)
         confirm = await self._visible_single(
             visible[0]
             .locator("button, a, [role=button]")
-            .filter(has_text=re.compile(r"^\s*(确定|确认|确认提交|提交审核)\s*$")),
+            .filter(has_text=re.compile(rf"^\s*(?:{names})\s*$")),
             "弹窗确认按钮",
         )
         await confirm.click()
