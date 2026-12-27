@@ -31,6 +31,15 @@ class WorkerSettings(BaseSettingsWithEnv):
         "https://fxg.jinritemai.com/ffa/g/list?sov_goodsType=0&tab=releaseRecord_success"
     )
     order_list_url: str = "https://fxg.jinritemai.com/ffa/morder/order/list"
+    order_detail_url: str = "https://fxg.jinritemai.com/ffa/morder/order/detail"
+    aftersale_list_url: str = (
+        "https://fxg.jinritemai.com/ffa/merchant-aftersale-workbench/aftersale/list"
+    )
+    aftersale_detail_url: str = (
+        "https://fxg.jinritemai.com/ffa/maftersale/aftersale/detail-v3"
+    )
+    coupon_list_url: str = "https://fxg.jinritemai.com/ffa/marketing/coupon/home?tab=manage"
+    alliance_url: str = "https://fxg.jinritemai.com/ffa/buyin/shop_smallshop"
     profile_dir: Path = Path.home() / ".ecom_agent" / "browser-profile"
     qr_image_path: Path = Path("artifacts") / "login-qr.png"
     channel: str | None = "msedge"

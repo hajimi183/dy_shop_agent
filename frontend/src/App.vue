@@ -20,6 +20,7 @@ import {
   Server,
   ShoppingBag,
   Sparkles,
+  TriangleAlert,
   Truck,
   Wrench,
   X,
@@ -188,12 +189,16 @@ const turns = computed(() => {
           .map((step) => step.name),
       ),
     ];
+    const stuckCount = processTurn.steps.filter(
+      (step) => step.status === "stuck",
+    ).length;
     result.push({
       index,
       key: `turn-${index}`,
       user: (summaryTurn?.user || processTurn.user || "").trim(),
       steps: processTurn.steps,
       replies,
+      stuckCount,
       processSummary: toolNames.length
         ? `调用 ${toolNames.join("、")}`
         : "思考整理",
@@ -224,6 +229,20 @@ function extractText(msg) {
 
 function renderMarkdown(text) {
   return md.render(text || "");
+}
+
+function detectStuckPayload(raw) {
+  try {
+    const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+    if (!parsed || typeof parsed !== "object") return null;
+    if (parsed.stuck === true) return parsed;
+    if (parsed.result && typeof parsed.result === "object") {
+      if (parsed.result.stuck === true) return parsed;
+    }
+  } catch {
+    return null;
+  }
+  return null;
 }
 
 function normalizeSummaryContent(content) {
@@ -339,10 +358,24 @@ function buildProcessTurns(msgs) {
       }
       const callId = msg.tool_call_id;
       const matched = callId ? turn.pendingByCallId[callId] : null;
-      const status = msg.status === "error" ? "error" : "success";
+      const stuckPayload = detectStuckPayload(raw);
+      const status = stuckPayload
+        ? "stuck"
+        : msg.status === "error"
+          ? "error"
+          : "success";
+      const stuckSummary = stuckPayload
+        ? stuckPayload.result?.error ||
+          stuckPayload.detail ||
+          stuckPayload.error ||
+          "工具卡住，需要查看诊断信息"
+        : null;
+      const screenshotText = stuckPayload?.result?.screenshot_text || "";
       if (matched) {
         matched.result = raw;
         matched.status = status;
+        matched.stuckSummary = stuckSummary;
+        matched.screenshotText = screenshotText;
         delete turn.pendingByCallId[callId];
       } else {
         turn.steps.push({
@@ -352,6 +385,8 @@ function buildProcessTurns(msgs) {
           args: null,
           result: raw,
           status,
+          stuckSummary,
+          screenshotText,
         });
       }
     }
@@ -878,6 +913,13 @@ onMounted(() => {
                           {{ turn.steps.length }} 步 ·
                           {{ turn.processSummary }}
                         </span>
+                        <span
+                          v-if="turn.stuckCount"
+                          class="process-stuck-badge"
+                        >
+                          <TriangleAlert :size="11" />
+                          {{ turn.stuckCount }} 个卡住诊断
+                        </span>
                       </span>
                       <span
                         class="process-switch"
@@ -927,6 +969,10 @@ onMounted(() => {
                                   :size="12"
                                   class="spin"
                                 />
+                                <TriangleAlert
+                                  v-else-if="step.status === 'stuck'"
+                                  :size="13"
+                                />
                                 <CircleCheck
                                   v-else-if="step.status === 'success'"
                                   :size="13"
@@ -942,10 +988,28 @@ onMounted(() => {
                                       : "未返回"
                                     : step.status === "error"
                                       ? "失败"
-                                      : "完成"
+                                      : step.status === "stuck"
+                                        ? "卡住"
+                                        : "完成"
                                 }}
                               </span>
                             </div>
+                            <div
+                              v-if="
+                                step.status === 'stuck' && step.stuckSummary
+                              "
+                              class="step-stuck-note"
+                            >
+                              <TriangleAlert :size="13" />
+                              <span>{{ step.stuckSummary }}</span>
+                            </div>
+                            <details
+                              v-if="step.screenshotText"
+                              class="step-details stuck"
+                            >
+                              <summary>截图文字说明</summary>
+                              <pre class="step-code">{{ step.screenshotText }}</pre>
+                            </details>
                             <details
                               v-if="
                                 step.args !== null && step.args !== undefined

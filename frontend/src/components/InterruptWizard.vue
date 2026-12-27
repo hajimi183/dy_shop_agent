@@ -97,14 +97,29 @@ function parseField(field, rawInput) {
     try {
       parsed = JSON.parse(text);
     } catch {
-      if (field.name === "platform_item_ids") {
-        parsed = text.split(/[\s,，]+/).filter(Boolean);
-      } else {
-        throw new Error("请输入合法的 JSON 数组");
-      }
+      // 兼容直接粘贴：platform_item_ids 可按空格/逗号分隔；图片路径/URL 可按换行或逗号分隔（每行一个）
+      const separator =
+        field.name === "platform_item_ids" ? /[\s,，]+/ : /\r?\n|[,，]/;
+      parsed = text
+        .split(separator)
+        .map((item) => item.trim().replace(/^["']|["']$/g, ""))
+        .filter(Boolean);
     }
-    if (!Array.isArray(parsed)) throw new Error("请输入 JSON 数组");
+    if (!Array.isArray(parsed)) throw new Error("请输入 JSON 数组或每行一个值");
     return { empty: parsed.length === 0, value: parsed };
+  }
+  if (field.type === "object") {
+    if (text === "") return { empty: true, value: {} };
+    let parsed;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      throw new Error('请输入 JSON 对象，例如 {"型号": "LY-001"}');
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error('请输入 JSON 对象，例如 {"型号": "LY-001"}');
+    }
+    return { empty: Object.keys(parsed).length === 0, value: parsed };
   }
   if (text === "") return { empty: true, value: "" };
   return { empty: false, value: text };
@@ -117,7 +132,13 @@ function formatProposed(proposed) {
 }
 
 function inputType(field) {
-  if (field.type === "array" || field.name === "skus") return "textarea";
+  if (
+    field.type === "array" ||
+    field.type === "object" ||
+    field.name === "skus"
+  ) {
+    return "textarea";
+  }
   return "text";
 }
 

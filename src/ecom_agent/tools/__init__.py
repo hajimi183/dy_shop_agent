@@ -2,8 +2,13 @@ from langchain_core.tools import BaseTool
 
 from ecom_agent.tools.media import video_pipeline_run
 from ecom_agent.tools.shop import (
+    aftersale_detail,
+    aftersale_list,
+    alliance_status,
+    coupon_list,
     listing_all,
     listing_approved,
+    listing_attributes_update,
     listing_banned,
     listing_create,
     listing_off_shelf,
@@ -16,6 +21,8 @@ from ecom_agent.tools.shop import (
     listing_sold_out,
     listing_status,
     listing_update,
+    order_detail,
+    order_list,
     order_pending_ship,
     order_ship,
     shop_login,
@@ -38,11 +45,18 @@ _AVAILABLE_TOOLS: dict[str, BaseTool] = {
     "listing_approved": listing_approved,
     "listing_create": listing_create,
     "listing_update": listing_update,
+    "listing_attributes_update": listing_attributes_update,
     "listing_publish": listing_publish,
     "listing_off_shelf": listing_off_shelf,
     "listing_on_shelf": listing_on_shelf,
+    "order_list": order_list,
+    "order_detail": order_detail,
     "order_pending_ship": order_pending_ship,
     "order_ship": order_ship,
+    "aftersale_list": aftersale_list,
+    "aftersale_detail": aftersale_detail,
+    "coupon_list": coupon_list,
+    "alliance_status": alliance_status,
     "video_pipeline_run": video_pipeline_run,
 }
 

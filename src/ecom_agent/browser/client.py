@@ -16,15 +16,25 @@ class BrowserActionError(RuntimeError):
 
 
 async def run_action(*, shop_id: str, action: str, payload: dict[str, Any]) -> dict[str, Any]:
-    async with httpx.AsyncClient(
-        base_url=browser_settings.worker_url,
-        timeout=browser_settings.request_timeout_seconds,
-        trust_env=False,  # Worker 调用不走系统代理，避免 127.0.0.1 被代理劫持
-    ) as client:
-        response = await client.post(
-            "/v1/actions",
-            json={"shop_id": shop_id, "action": action, "payload": payload},
-        )
+    try:
+        async with httpx.AsyncClient(
+            base_url=browser_settings.worker_url,
+            timeout=browser_settings.request_timeout_seconds,
+            trust_env=False,  # Worker 调用不走系统代理，避免 127.0.0.1 被代理劫持
+        ) as client:
+            response = await client.post(
+                "/v1/actions",
+                json={"shop_id": shop_id, "action": action, "payload": payload},
+            )
+    except httpx.TimeoutException as exc:
+        raise BrowserActionError(
+            f"浏览器动作 {action} 请求超时（{browser_settings.worker_url}）：{exc}"
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise BrowserActionError(
+            f"无法连接浏览器 Worker（{browser_settings.worker_url}），"
+            f"动作 {action} 未执行：{exc}"
+        ) from exc
 
     if response.status_code == 409:
         detail = response.json().get("detail", "浏览器动作未完成，请稍后重试")

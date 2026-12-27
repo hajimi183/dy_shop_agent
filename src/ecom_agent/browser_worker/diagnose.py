@@ -77,14 +77,79 @@ PAGE_STATE_JS = """() => {
     };
 }"""
 
-VISION_PROMPT = """你是浏览器自动化排障助手。下面是一次抖店后台自动化动作卡住时的页面截图。
-动作：{action}
-报错：{error}
-请用中文简洁回答：
-1. 当前页面处于什么状态，是否有弹窗、提示或校验错误（请原样引用关键文字）；
-2. 最可能卡住的原因属于哪类：参数/输入格式问题、未登录/验证码、页面加载中、还是页面流程改版/出现意外弹窗；
-3. 如果属于参数问题，给出要修改什么参数；如果属于流程改版或意外弹窗，明确说明自动化脚本无法自行修复。
-只描述截图中能看到的内容，不要编造。"""
+VISION_PROMPT = """我在通过 Playwright 自动操作抖店后台浏览器。页面要填的数据和点击顺序都是脚本里写死的，如果遇到格式不对、平台校验报错、弹窗或者页面流程变化，脚本就会卡住或点击失败。
+现在出问题了，我的 Playwright 流程卡在这里了，你帮我看下问题出在哪、为什么卡住。
+当前执行动作：{action}
+Playwright 报错：{error}
+截图说明：{focus_desc}
+页面 DOM 辅助信息（整页范围，可能比截图更全）：
+{dom_state}
+
+请用中文简洁回答，只依据截图和辅助信息，不要编造；如果截图与 DOM 辅助信息矛盾，请指出：
+1. 当前页面停在哪一步、处于什么状态（例如商品材料页、商品信息表单、订单发货弹窗、登录页等）；
+2. 是否有弹窗、Toast、表单校验错误或其它异常提示，有的话请原样引用关键文字；
+3. 判断卡住原因属于哪类：输入数据/格式不符合要求、未登录/验证码、页面还在加载、出现意外弹窗阻挡、还是页面流程改版（脚本选择器/步骤与当前页面对不上）；
+4. 处理建议：如果是参数或格式问题，明确说明要改哪个字段、应该改成什么格式；如果是意外弹窗、流程改版或脚本问题，明确说明 Playwright 脚本无法靠改参数解决，需要人工修改自动化逻辑。"""
+
+FOCUS_FAILURE_JS = """() => {
+    const compact = el => (el.innerText || '').replace(/\\s+/g, ' ').trim();
+    const visible = el => {
+        const rect = el.getBoundingClientRect();
+        const style = getComputedStyle(el);
+        return rect.width > 0 && rect.height > 0
+            && style.display !== 'none'
+            && style.visibility !== 'hidden'
+            && style.opacity !== '0';
+    };
+    const inViewport = el => {
+        const rect = el.getBoundingClientRect();
+        return rect.bottom > 0 && rect.top < window.innerHeight
+            && rect.right > 0 && rect.left < window.innerWidth;
+    };
+    const errorEls = Array.from(
+        document.querySelectorAll('.ecom-g-form-item-explain-error, [class*="explain-error"]')
+    ).filter(visible).filter(el => compact(el).length > 0);
+    const offscreenError = errorEls.find(el => !inViewport(el));
+    if (offscreenError) {
+        offscreenError.scrollIntoView({ block: 'center', inline: 'center' });
+        return { kind: 'form_error', text: compact(offscreenError).slice(0, 120) };
+    }
+    const toastEls = Array.from(
+        document.querySelectorAll(
+            '.ecom-g-message, .ecom-g-message-notice-content, '
+            + '.ecom-g-notification, [class*="toast"], '
+            + '[class*="Toast"], [role=alert]'
+        )
+    ).filter(visible).filter(el => compact(el).length > 0);
+    const offscreenToast = toastEls.find(el => !inViewport(el));
+    if (offscreenToast) {
+        offscreenToast.scrollIntoView({ block: 'center', inline: 'center' });
+        return { kind: 'toast', text: compact(offscreenToast).slice(0, 120) };
+    }
+    const dialogs = Array.from(
+        document.querySelectorAll('[role=dialog], [class*=modal], [class*=Modal]')
+    ).filter(visible).filter(el => {
+        const rect = el.getBoundingClientRect();
+        return rect.width >= 120 && rect.height >= 60;
+    });
+    if (dialogs.length) {
+        return { kind: 'dialog', text: compact(dialogs[0]).slice(0, 120) };
+    }
+    if (errorEls.length) {
+        return { kind: 'form_error', text: compact(errorEls[0]).slice(0, 120) };
+    }
+    if (toastEls.length) {
+        return { kind: 'toast', text: compact(toastEls[0]).slice(0, 120) };
+    }
+    return { kind: 'current_viewport', text: '' };
+}"""
+
+FOCUS_DESCRIPTIONS = {
+    "form_error": "已滚动到表单校验错误位置截图",
+    "toast": "已滚动到页面提示位置截图",
+    "dialog": "页面存在弹窗，按当前视口截图",
+    "current_viewport": "按报错时滚动位置截取当前视口",
+}
 
 
 async def _collect_page_state(page: Page) -> dict[str, Any]:
@@ -116,13 +181,33 @@ def _format_dom_summary(state: dict[str, Any]) -> str:
     return "\n".join(parts) if parts else "无法读取页面 DOM 信息"
 
 
+async def _focus_failure_area(page: Page) -> dict[str, str]:
+    """截图前把视口带到失败相关位置：弹窗不滚动，错误/提示若在视口外则滚到可见。"""
+    try:
+        result = await page.evaluate(FOCUS_FAILURE_JS)
+    except PlaywrightError:
+        return {"kind": "current_viewport", "text": ""}
+    if not isinstance(result, dict):
+        return {"kind": "current_viewport", "text": ""}
+    kind = str(result.get("kind") or "current_viewport")
+    return {"kind": kind, "text": str(result.get("text") or "")}
+
+
 async def _caption_with_vision(
-    image_bytes: bytes, action: str, error: str
+    image_bytes: bytes,
+    action: str,
+    error: str,
+    dom_state: str,
+    focus: dict[str, str],
 ) -> str | None:
     api_key, base_url, model = resolve_vision_config()
     if not api_key or not base_url or not model:
         return None
     data_url = "data:image/png;base64," + base64.b64encode(image_bytes).decode("ascii")
+    focus_kind = focus.get("kind") or "current_viewport"
+    focus_desc = FOCUS_DESCRIPTIONS.get(focus_kind, FOCUS_DESCRIPTIONS["current_viewport"])
+    if focus.get("text"):
+        focus_desc += f"（定位元素：{focus['text']}）"
     payload = {
         "model": model,
         "temperature": 0,
@@ -133,7 +218,12 @@ async def _caption_with_vision(
                 "content": [
                     {
                         "type": "text",
-                        "text": VISION_PROMPT.format(action=action, error=error),
+                        "text": VISION_PROMPT.format(
+                            action=action,
+                            error=error,
+                            focus_desc=focus_desc,
+                            dom_state=dom_state[:1800],
+                        ),
                     },
                     {"type": "image_url", "image_url": {"url": data_url}},
                 ],
@@ -164,8 +254,23 @@ async def _caption_with_vision(
 
 
 async def diagnose_stuck(page: Page, action: str, error: Exception) -> dict[str, Any]:
-    """动作卡住/报错时：截图 + 转成文字 + 页面状态摘要，返回给上层模型自纠错。"""
+    """动作卡住/报错时：定位失败区域截图 + 转成文字 + 页面状态摘要，返回给上层模型自纠错。"""
     state = await _collect_page_state(page)
+    dom_summary = _format_dom_summary(state)
+    focus = await _focus_failure_area(page)
+    try:
+        viewport = await page.evaluate(
+            "() => ({ width: window.innerWidth, height: window.innerHeight, "
+            "scroll_y: Math.round(window.scrollY), "
+            "page_height: Math.max(document.body.scrollHeight, document.documentElement.scrollHeight) })"
+        )
+    except PlaywrightError:
+        viewport = {}
+    if focus.get("kind") in {"form_error", "toast"}:
+        try:
+            await page.wait_for_timeout(350)
+        except PlaywrightError:
+            pass
     stamp = time.strftime("%Y%m%d-%H%M%S")
     safe_action = "".join(
         char if char.isalnum() or char in "-_." else "_" for char in action
@@ -188,7 +293,7 @@ async def diagnose_stuck(page: Page, action: str, error: Exception) -> dict[str,
     if image_bytes is not None:
         try:
             screenshot_text = await _caption_with_vision(
-                image_bytes, action, str(error)
+                image_bytes, action, str(error), dom_summary, focus
             )
             if screenshot_text:
                 source = "vision_model"
@@ -196,7 +301,6 @@ async def diagnose_stuck(page: Page, action: str, error: Exception) -> dict[str,
             vision_error = str(exc)[:300]
 
     if not screenshot_text:
-        dom_summary = _format_dom_summary(state)
         if vision_error:
             screenshot_text = (
                 "视觉模型调用失败，以下为截图对应的页面 DOM 文本摘要：\n"
@@ -223,6 +327,9 @@ async def diagnose_stuck(page: Page, action: str, error: Exception) -> dict[str,
         "visible_buttons": state.get("buttons") or [],
         "body_text_excerpt": state.get("body_text") or "",
         "screenshot_path": screenshot_path,
+        "screenshot_scope": "viewport",
+        "screenshot_focus": focus.get("kind") or "current_viewport",
+        "page_viewport": viewport,
         "screenshot_text": screenshot_text,
         "screenshot_text_source": source,
         "guidance": (

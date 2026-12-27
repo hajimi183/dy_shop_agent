@@ -182,6 +182,29 @@ class ListingUpdateInput(BaseModel):
     )
 
 
+class ListingAttributesInput(BaseModel):
+    shop_id: str = Field(
+        default=DEFAULT_SHOP_ID, description="店铺 ID，可省略，默认当前店铺"
+    )
+    platform_item_id: str = Field(description="平台商品 ID")
+    attributes: dict[str, str] = Field(
+        description=(
+            "要修改或补全的类目属性键值对象，例如 "
+            '{"型号": "LY-001", "生产企业名称": "XX工具厂", "产地": "浙江省"}；'
+            "只传需要修改的属性，属性名必须与商品编辑页类目属性名称一致"
+        )
+    )
+    hint: str | None = Field(
+        default=None, description="给人工确认弹窗的动态提示"
+    )
+    field_hints: dict[str, str] | None = Field(
+        default=None, description="按字段给出的动态要求，会显示在确认弹窗对应字段说明中"
+    )
+    confirm: bool = Field(
+        default=False, description="明确确认修改类目属性并保存时必须为 true"
+    )
+
+
 class ListingPublishInput(BaseModel):
     shop_id: str = Field(
         default=DEFAULT_SHOP_ID, description="店铺 ID，可省略，默认当前店铺"
@@ -198,6 +221,73 @@ class ListingBatchInput(BaseModel):
     platform_item_ids: list[str] = Field(description="平台商品 ID 列表")
     hint: str | None = Field(default=None, description="给人工确认弹窗的动态提示")
     confirm: bool = Field(default=False, description="明确确认批量上下架时必须为 true")
+
+
+class OrderListInput(BaseModel):
+    shop_id: str = Field(
+        default=DEFAULT_SHOP_ID, description="店铺 ID，可省略，默认当前店铺"
+    )
+    status: str = Field(
+        description=(
+            "必填，只填一个订单状态标签：全部订单 / 待支付 / 待发货 / "
+            "24h需发货及揽收 / 超时未发货及揽收 / 已发货 / 售后中 / 已完成 / 已关闭。"
+            "需要查询多个状态时请按状态分别调用本工具，不要合并传入"
+        )
+    )
+    max_pages: int = Field(
+        default=50, ge=1, le=200, description="最多读取页数，默认 50 页"
+    )
+
+
+class OrderDetailInput(BaseModel):
+    shop_id: str = Field(
+        default=DEFAULT_SHOP_ID, description="店铺 ID，可省略，默认当前店铺"
+    )
+    order_id: str = Field(description="平台订单编号（纯数字）")
+
+
+class AftersaleListInput(BaseModel):
+    shop_id: str = Field(
+        default=DEFAULT_SHOP_ID, description="店铺 ID，可省略，默认当前店铺"
+    )
+    status: str = Field(
+        default="全部",
+        description=(
+            "可选，售后快捷筛选状态，默认 全部：全部待审核 / 未发货退款 / 已发货退款 / "
+            "退货退款 / 换货 / 补寄 / 维修 / 全部待收货/发货/取货 / 退货待收货 / "
+            "换货待收货/发货 / 退货待取货 / 待消费者退货 / 待消费者收货 / 投诉至监管 / "
+            "催售后 / 临期6h待处理 / 仲裁待协商 / 仲裁待举证 / 仲裁平台处理中"
+        ),
+    )
+    max_pages: int = Field(
+        default=50, ge=1, le=200, description="最多读取页数，默认 50 页"
+    )
+
+
+class AftersaleDetailInput(BaseModel):
+    shop_id: str = Field(
+        default=DEFAULT_SHOP_ID, description="店铺 ID，可省略，默认当前店铺"
+    )
+    after_sale_id: str = Field(description="平台售后编号（纯数字，可从售后列表获取）")
+
+
+class CouponListInput(BaseModel):
+    shop_id: str = Field(
+        default=DEFAULT_SHOP_ID, description="店铺 ID，可省略，默认当前店铺"
+    )
+    category: str | None = Field(
+        default=None,
+        description="可选优惠券分类：基础优惠券 / 复购券 / 人群惊喜券；省略查询全部",
+    )
+    max_pages: int = Field(
+        default=20, ge=1, le=200, description="最多读取页数，默认 20 页"
+    )
+
+
+class ShopActionInput(BaseModel):
+    shop_id: str = Field(
+        default=DEFAULT_SHOP_ID, description="店铺 ID，可省略，默认当前店铺"
+    )
 
 
 class OrderPendingShipInput(BaseModel):
@@ -437,6 +527,27 @@ async def listing_update(
     return await run_action(shop_id=shop_id, action="listing.update", payload=payload)
 
 
+@tool("listing_attributes_update", args_schema=ListingAttributesInput)
+async def listing_attributes_update(
+    platform_item_id: str,
+    attributes: dict[str, str],
+    confirm: bool = False,
+    hint: str | None = None,
+    field_hints: dict[str, str] | None = None,
+    shop_id: str = DEFAULT_SHOP_ID,
+) -> dict[str, Any]:
+    """修改或补全商品类目属性并保存（如 型号、生产企业名称、产地、商品类型、主材质、尺寸、含包装最大尺寸/重量 等，具体以商品编辑页类目属性为准）：打开编辑页填写文本输入或下拉选择属性，点发布商品，成功后重新打开编辑页回读确认。高风险操作，仅在 confirm=true 时执行；平台校验失败会原样返回错误。"""
+    return await run_action(
+        shop_id=shop_id,
+        action="listing.attributes_update",
+        payload={
+            "platform_item_id": platform_item_id,
+            "attributes": attributes,
+            "confirm": confirm,
+        },
+    )
+
+
 @tool("listing_publish", args_schema=ListingPublishInput)
 async def listing_publish(
     platform_item_id: str,
@@ -479,6 +590,82 @@ async def listing_on_shelf(
         shop_id=shop_id,
         action="listing.on_shelf",
         payload={"platform_item_ids": platform_item_ids, "confirm": confirm},
+    )
+
+
+@tool("order_list", args_schema=OrderListInput)
+async def order_list(
+    status: str,
+    shop_id: str = DEFAULT_SHOP_ID,
+    max_pages: int = 50,
+) -> dict[str, Any]:
+    """按单个订单状态查询订单列表并自动翻页，返回该状态订单数量及订单列表。status 必填且一次只能传一个状态标签：全部订单 / 待支付 / 待发货 / 24h需发货及揽收 / 超时未发货及揽收 / 已发货 / 售后中 / 已完成 / 已关闭（可用别名：全部、待付款、待收货、售后）。每个订单包含订单编号、下单时间、商品标题/规格/商家编码/商品单ID/单价/数量/售后状态/订单状态/承诺发货时效/商家收入金额/收货信息/可执行操作。用户问多个状态时分别调用，不要用一次调用合并多个状态。"""
+    return await run_action(
+        shop_id=shop_id,
+        action="order.list",
+        payload={"status": status, "max_pages": max_pages},
+    )
+
+
+@tool("order_detail", args_schema=OrderDetailInput)
+async def order_detail(
+    order_id: str, shop_id: str = DEFAULT_SHOP_ID
+) -> dict[str, Any]:
+    """按平台订单编号查询单个订单详情：订单与交易信息、退款/金额、买家与收货信息、商品信息、物流信息，以及页面可见文本 text。只读，不改订单。"""
+    return await run_action(
+        shop_id=shop_id,
+        action="order.detail",
+        payload={"order_id": order_id},
+    )
+
+
+@tool("aftersale_list", args_schema=AftersaleListInput)
+async def aftersale_list(
+    status: str = "全部",
+    max_pages: int = 50,
+    shop_id: str = DEFAULT_SHOP_ID,
+) -> dict[str, Any]:
+    """读取售后工作台售后单列表并自动翻页：售后编号、订单编号、售后类型、商品标题/规格/商家编码/标签、应付金额/购买件数、售后退款金额/申请件数/申请原因/申请时间、售后状态、纠纷仲裁、物流信息、可执行操作。status 可指定快捷筛选（如 全部待审核/未发货退款/已发货退款/退货退款/换货/补寄/维修 等），默认 全部。只读，不处理售后。"""
+    return await run_action(
+        shop_id=shop_id,
+        action="aftersale.list",
+        payload={"status": status, "max_pages": max_pages},
+    )
+
+
+@tool("aftersale_detail", args_schema=AftersaleDetailInput)
+async def aftersale_detail(
+    after_sale_id: str, shop_id: str = DEFAULT_SHOP_ID
+) -> dict[str, Any]:
+    """按平台售后编号查询售后单详情：售后类型/原因/申请时间、订单与物流信息、退款金额与退款记录、售后记录时间线，以及页面可见文本 text。只读，不处理售后。"""
+    return await run_action(
+        shop_id=shop_id,
+        action="aftersale.detail",
+        payload={"after_sale_id": after_sale_id},
+    )
+
+
+@tool("coupon_list", args_schema=CouponListInput)
+async def coupon_list(
+    category: str | None = None,
+    max_pages: int = 20,
+    shop_id: str = DEFAULT_SHOP_ID,
+) -> dict[str, Any]:
+    """读取抖店优惠券管理列表（只读）：优惠券名称/优惠内容/领取与发放量/核销量/数据效果/推广方式/活动状态等，可按分类 基础优惠券/复购券/人群惊喜券 查询。不创建或修改优惠券。"""
+    return await run_action(
+        shop_id=shop_id,
+        action="coupon.list",
+        payload={"category": category, "max_pages": max_pages},
+    )
+
+
+@tool("alliance_status", args_schema=ShopActionInput)
+async def alliance_status(shop_id: str = DEFAULT_SHOP_ID) -> dict[str, Any]:
+    """查询店铺精选联盟（联盟推广）状态：是否已开通、若未开通则返回页面显示的入驻条件与限制，以及页面文本。只读，不提交入驻。"""
+    return await run_action(
+        shop_id=shop_id,
+        action="alliance.status",
+        payload={},
     )
 
 

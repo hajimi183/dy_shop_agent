@@ -99,6 +99,47 @@ async def run_action(action_request: ActionRequest, request: Request) -> dict[st
                 "detail": message,
                 "result": diagnosis,
             }
+        if isinstance(result, dict):
+            status = result.get("status")
+            stage = result.get("stage")
+            pre_page_failure = stage == "precheck" or (
+                action_request.action == "listing.create" and stage == "images"
+            )
+            if (
+                status in {"failed", "unverified", "partial_failed", "precheck_failed"}
+                and not pre_page_failure
+            ):
+                # 工具返回了异常/未完成结果：同样截图并让视觉模型结合页面现状分析原因
+                try:
+                    page = await request.app.state.session.get_page()
+                except Exception:  # noqa: BLE001 - 无可用页面时保留原始结果
+                    page = None
+                if page is not None:
+                    summary = (
+                        result.get("message")
+                        or "；".join(str(item) for item in (result.get("errors") or []))
+                        or f"动作返回未完成状态：{status}"
+                    )
+                    try:
+                        diagnosis = await diagnose_stuck(
+                            page, action_request.action, RuntimeError(summary)
+                        )
+                    except Exception:  # noqa: BLE001 - 诊断失败不覆盖动作结果
+                        diagnosis = None
+                    if diagnosis:
+                        result = {
+                            **result,
+                            "stuck": True,
+                            "diagnosis": diagnosis,
+                            "screenshot_path": diagnosis.get("screenshot_path"),
+                            "screenshot_text": diagnosis.get("screenshot_text"),
+                            "screenshot_text_source": diagnosis.get(
+                                "screenshot_text_source"
+                            ),
+                            "screenshot_focus": diagnosis.get("screenshot_focus"),
+                            "screenshot_scope": diagnosis.get("screenshot_scope"),
+                            "page_viewport": diagnosis.get("page_viewport"),
+                        }
     return {
         "ok": True,
         "shop_id": action_request.shop_id,

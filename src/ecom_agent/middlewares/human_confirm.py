@@ -161,6 +161,22 @@ HUMAN_GATES: dict[str, HumanGate] = {
             "skus",
         ),
     ),
+    "listing_attributes_update": HumanGate(
+        title="修改商品类目属性需要人工确认商品 ID 与属性值",
+        fields=(
+            _field("platform_item_id", "平台商品 ID", required=True),
+            _field(
+                "attributes",
+                "类目属性（属性名: 属性值）",
+                type="object",
+                required=True,
+                description=(
+                    'JSON 对象，例如 {"型号": "LY-001", "产地": "浙江省"}；'
+                    "只填需要修改的属性，属性名需与商品编辑页一致"
+                ),
+            ),
+        ),
+    ),
     "listing_publish": HumanGate(
         title="提交商品审核需要人工确认商品 ID",
         fields=(_field("platform_item_id", "平台商品 ID", required=True),),
