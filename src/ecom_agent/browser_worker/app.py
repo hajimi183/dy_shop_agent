@@ -7,6 +7,7 @@ from playwright.async_api import Error as PlaywrightError
 from pydantic import BaseModel, Field
 
 from ecom_agent.browser_worker.actions import ActionError, BrowserActions
+from ecom_agent.browser_worker.diagnose import diagnose_stuck
 from ecom_agent.browser_worker.session import (
     BrowserSession,
     HumanTakeoverRequired,
@@ -75,13 +76,29 @@ async def run_action(action_request: ActionRequest, request: Request) -> dict[st
             ) from exc
         except HumanTakeoverRequired as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-        except ActionError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except PlaywrightError as exc:
-            raise HTTPException(
-                status_code=400,
-                detail=f"浏览器操作失败，请检查页面状态与选择器：{exc}",
-            ) from exc
+        except (ActionError, PlaywrightError) as exc:
+            # 动作卡住/失败：截图并转成文字，把页面现状与排障建议返回给上层模型自纠错
+            try:
+                page = await request.app.state.session.get_page()
+            except Exception:  # noqa: BLE001 - 浏览器不可用时只返回原始错误
+                page = None
+            if page is None:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            message = (
+                f"浏览器操作失败，请检查页面状态与选择器：{exc}"
+                if isinstance(exc, PlaywrightError)
+                else str(exc)
+            )
+            diagnosis = await diagnose_stuck(page, action_request.action, exc)
+            diagnosis["error"] = message
+            return {
+                "ok": False,
+                "shop_id": action_request.shop_id,
+                "action": action_request.action,
+                "stuck": True,
+                "detail": message,
+                "result": diagnosis,
+            }
     return {
         "ok": True,
         "shop_id": action_request.shop_id,

@@ -11,6 +11,13 @@ class WorkerSettings(BaseSettingsWithEnv):
     draft_url: str = "https://fxg.jinritemai.com/ffa/g/draft"
     product_list_url: str = "https://fxg.jinritemai.com/ffa/g/list"
     all_list_url: str = "https://fxg.jinritemai.com/ffa/g/list?tab=all"
+    selling_list_url: str = (
+        "https://fxg.jinritemai.com/ffa/g/list?sov_goodsType=0&sov_offline_type=&tab=onSale"
+    )
+    sold_out_list_url: str = (
+        "https://fxg.jinritemai.com/ffa/g/list?sov_draft_status=0&sov_goodsType=0&tab=sellOut"
+    )
+    off_shelf_list_url: str = "https://fxg.jinritemai.com/ffa/g/list?tab=offline"
     pending_review_list_url: str = (
         "https://fxg.jinritemai.com/ffa/g/list?sov_goodsType=0&tab=releaseRecord_in_progress"
     )
@@ -20,6 +27,10 @@ class WorkerSettings(BaseSettingsWithEnv):
     banned_list_url: str = (
         "https://fxg.jinritemai.com/ffa/g/list?sov_draft_status=0&sov_goodsType=0&tab=forbidden"
     )
+    passed_list_url: str = (
+        "https://fxg.jinritemai.com/ffa/g/list?sov_goodsType=0&tab=releaseRecord_success"
+    )
+    order_list_url: str = "https://fxg.jinritemai.com/ffa/morder/order/list"
     profile_dir: Path = Path.home() / ".ecom_agent" / "browser-profile"
     qr_image_path: Path = Path("artifacts") / "login-qr.png"
     channel: str | None = "msedge"

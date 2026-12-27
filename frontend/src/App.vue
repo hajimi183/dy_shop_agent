@@ -1,0 +1,1071 @@
+<script setup>
+import { computed, nextTick, onMounted, ref, watch } from "vue";
+import { NButton, NConfigProvider, NInput } from "naive-ui";
+import MarkdownIt from "markdown-it";
+import {
+  AlertCircle,
+  ArrowUp,
+  Bot,
+  Brain,
+  Check,
+  ChevronRight,
+  CircleCheck,
+  CircleX,
+  Copy,
+  Loader2,
+  MessageSquareText,
+  Package,
+  Plus,
+  RefreshCw,
+  Server,
+  ShoppingBag,
+  Sparkles,
+  Truck,
+  Wrench,
+  X,
+} from "lucide-vue-next";
+
+import InterruptWizard from "./components/InterruptWizard.vue";
+import {
+  createThread,
+  DEFAULT_BASE_URL,
+  getThreadState,
+  searchAssistants,
+  streamRun,
+} from "./api.js";
+
+const md = new MarkdownIt({ html: false, linkify: true, breaks: true });
+
+const themeOverrides = {
+  common: {
+    primaryColor: "#4f46e5",
+    primaryColorHover: "#6366f1",
+    primaryColorPressed: "#4338ca",
+    primaryColorSuppl: "#6366f1",
+    borderRadius: "10px",
+    borderRadiusSmall: "8px",
+    fontFamily:
+      "-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'HarmonyOS Sans SC', 'Microsoft YaHei UI', sans-serif",
+  },
+  Button: {
+    fontWeight: "600",
+    borderRadiusMedium: "10px",
+    borderRadiusLarge: "12px",
+  },
+  Input: {
+    borderRadius: "10px",
+  },
+};
+
+const ASSISTANT_META = {
+  main_agent: {
+    title: "主 Agent",
+    desc: "统筹商品、订单与视频任务",
+    icon: Bot,
+    tint: "indigo",
+  },
+  douyin_shop_agent: {
+    title: "抖店 Agent",
+    desc: "商品编辑 · 上下架 · 订单发货",
+    icon: ShoppingBag,
+    tint: "emerald",
+  },
+  video_agent: {
+    title: "视频 Agent",
+    desc: "生成商品短视频",
+    icon: Sparkles,
+    tint: "amber",
+  },
+  video_pipeline: {
+    title: "视频流水线",
+    desc: "脚本 → 素材 → 合成 → 质检",
+    icon: Package,
+    tint: "rose",
+  },
+};
+
+const SUGGESTIONS = [
+  {
+    icon: ShoppingBag,
+    title: "看看售卖中的商品",
+    text: "帮我看看现在售卖中的商品有哪些",
+  },
+  {
+    icon: MessageSquareText,
+    title: "修改商品价格",
+    text: "把「超级无敌好用扳手」的价格改成 2 元",
+  },
+  {
+    icon: Truck,
+    title: "查看待发货订单",
+    text: "列出所有待发货订单",
+  },
+  {
+    icon: Sparkles,
+    title: "做个商品短视频",
+    text: "帮我为扳手生成一条 30 秒的带货短视频",
+  },
+];
+
+const apiBaseUrl = ref(
+  localStorage.getItem("ecom.apiBaseUrl") || DEFAULT_BASE_URL,
+);
+const assistants = ref([]);
+const selectedAssistantId = ref(
+  localStorage.getItem("ecom.assistantId") || "",
+);
+const loadingAssistants = ref(false);
+const threadId = ref("");
+const messages = ref([]);
+const draft = ref("");
+const running = ref(false);
+const statusText = ref("就绪");
+const errorText = ref("");
+const pendingInterrupt = ref(null);
+const runId = ref("");
+const copied = ref(false);
+const turnSummary = ref([]);
+const processOverrides = ref({});
+const chatEl = ref(null);
+const composerEl = ref(null);
+
+const selectedAssistant = computed(
+  () =>
+    assistants.value.find(
+      (item) => item.assistant_id === selectedAssistantId.value,
+    ) || null,
+);
+
+function metaFor(item) {
+  if (!item) {
+    return {
+      title: "未选择助手",
+      desc: "请连接 Agent Server 并选择助手",
+      icon: Bot,
+      tint: "indigo",
+    };
+  }
+  return (
+    ASSISTANT_META[item.graph_id] || {
+      title: item.graph_id || "助手",
+      desc: "自定义 Agent",
+      icon: Bot,
+      tint: "indigo",
+    }
+  );
+}
+
+const currentMeta = computed(() => metaFor(selectedAssistant.value));
+
+const statusKind = computed(() => {
+  if (errorText.value) return "error";
+  if (pendingInterrupt.value) return "waiting";
+  if (running.value) return "running";
+  return "idle";
+});
+
+// 每一轮对话：用户气泡 + 思考过程步骤（工具调用/返回）+ turn_summary 中的最终回复
+const turns = computed(() => {
+  const processTurns = buildProcessTurns(messages.value);
+  const summaryTurns = buildSummaryTurns(turnSummary.value);
+  const count = Math.max(processTurns.length, summaryTurns.length);
+  const result = [];
+  for (let index = 0; index < count; index += 1) {
+    const processTurn = processTurns[index] || {
+      user: "",
+      steps: [],
+      fallbackReplies: [],
+    };
+    const summaryTurn = summaryTurns[index] || null;
+    const replies = (summaryTurn
+      ? summaryTurn.replies
+      : processTurn.fallbackReplies
+    ).filter((reply) => reply.content && reply.content.trim());
+    const toolNames = [
+      ...new Set(
+        processTurn.steps
+          .filter((step) => step.kind === "tool")
+          .map((step) => step.name),
+      ),
+    ];
+    result.push({
+      index,
+      key: `turn-${index}`,
+      user: (summaryTurn?.user || processTurn.user || "").trim(),
+      steps: processTurn.steps,
+      replies,
+      processSummary: toolNames.length
+        ? `调用 ${toolNames.join("、")}`
+        : "思考整理",
+    });
+  }
+  return result;
+});
+
+function extractText(msg) {
+  const content = msg?.content;
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((block) => {
+        if (typeof block === "string") return block;
+        if (block && typeof block === "object") {
+          if (block.type === "text") return block.text || "";
+          if (typeof block.text === "string") return block.text;
+        }
+        return "";
+      })
+      .filter(Boolean)
+      .join("\n");
+  }
+  if (content == null) return "";
+  return String(content);
+}
+
+function renderMarkdown(text) {
+  return md.render(text || "");
+}
+
+function normalizeSummaryContent(content) {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((block) => {
+        if (typeof block === "string") return block;
+        if (block && typeof block === "object") {
+          if (block.type === "text") return block.text || "";
+          if (typeof block.text === "string") return block.text;
+        }
+        return "";
+      })
+      .filter(Boolean)
+      .join("\n");
+  }
+  if (content == null) return "";
+  return String(content);
+}
+
+// 解析后端 turn_summary：按 human 分段，只保留可见消息（去掉工具调用与工具返回）
+function buildSummaryTurns(summary) {
+  if (!Array.isArray(summary)) return [];
+  const list = [];
+  let current = null;
+  for (const item of summary) {
+    if (!item || typeof item !== "object") continue;
+    const role = item.role || item.type || "ai";
+    const content = normalizeSummaryContent(item.content);
+    if (role === "human") {
+      current = { user: content, replies: [] };
+      list.push(current);
+      continue;
+    }
+    if (!current) {
+      current = { user: "", replies: [] };
+      list.push(current);
+    }
+    if (content.trim()) {
+      current.replies.push({ role, content });
+    }
+  }
+  return list;
+}
+
+// 解析完整 state.messages：按 human 分段，提取工具调用 / 返回等思考过程步骤
+function buildProcessTurns(msgs) {
+  if (!Array.isArray(msgs)) return [];
+  const list = [];
+  let current = null;
+  const ensureTurn = () => {
+    if (!current) {
+      current = {
+        user: "",
+        steps: [],
+        fallbackReplies: [],
+        pendingByCallId: {},
+      };
+      list.push(current);
+    }
+    return current;
+  };
+  for (const msg of msgs) {
+    if (!msg || typeof msg !== "object") continue;
+    const type = msg.type;
+    if (type === "system") continue;
+    if (type === "human") {
+      current = {
+        user: extractText(msg),
+        steps: [],
+        fallbackReplies: [],
+        pendingByCallId: {},
+      };
+      list.push(current);
+      continue;
+    }
+    const turn = ensureTurn();
+    if (type === "ai") {
+      const text = extractText(msg);
+      const calls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+      if (calls.length) {
+        if (text.trim()) {
+          turn.steps.push({
+            kind: "thought",
+            key: `${msg.id || "ai"}-thought-${turn.steps.length}`,
+            text,
+          });
+        }
+        for (const call of calls) {
+          const step = {
+            kind: "tool",
+            key: call.id || `${msg.id || "ai"}-call-${turn.steps.length}`,
+            name: call.name || "tool",
+            args: call.args ?? {},
+            result: null,
+            status: "pending",
+          };
+          turn.steps.push(step);
+          if (call.id) turn.pendingByCallId[call.id] = step;
+        }
+      } else if (text.trim()) {
+        turn.fallbackReplies.push({ role: "ai", content: text });
+      }
+      continue;
+    }
+    if (type === "tool") {
+      const raw = msg.content;
+      const rawText = typeof raw === "string" ? raw : extractText(msg);
+      if (rawText.startsWith("Returning structured response:")) {
+        turn.fallbackReplies.push({ role: "tool", content: rawText });
+        continue;
+      }
+      const callId = msg.tool_call_id;
+      const matched = callId ? turn.pendingByCallId[callId] : null;
+      const status = msg.status === "error" ? "error" : "success";
+      if (matched) {
+        matched.result = raw;
+        matched.status = status;
+        delete turn.pendingByCallId[callId];
+      } else {
+        turn.steps.push({
+          kind: "tool",
+          key: callId || `tool-result-${turn.steps.length}`,
+          name: msg.name || "tool",
+          args: null,
+          result: raw,
+          status,
+        });
+      }
+    }
+  }
+  for (const turn of list) delete turn.pendingByCallId;
+  return list;
+}
+
+function isTurnActive(index) {
+  return (
+    index === turns.value.length - 1 &&
+    (running.value || Boolean(pendingInterrupt.value))
+  );
+}
+
+function isProcessOpen(turn, index) {
+  const override = processOverrides.value[turn.key];
+  if (override !== undefined) return override;
+  return isTurnActive(index);
+}
+
+function toggleProcess(turn, index) {
+  const currentlyOpen = isProcessOpen(turn, index);
+  processOverrides.value = {
+    ...processOverrides.value,
+    [turn.key]: !currentlyOpen,
+  };
+}
+
+function prettyText(value) {
+  if (value == null) return "";
+  if (typeof value === "string") {
+    try {
+      return JSON.stringify(JSON.parse(value), null, 2);
+    } catch {
+      return value;
+    }
+  }
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
+}
+
+async function loadAssistants() {
+  loadingAssistants.value = true;
+  errorText.value = "";
+  try {
+    const list = await searchAssistants(apiBaseUrl.value);
+    assistants.value = Array.isArray(list) ? list : [];
+    if (
+      !assistants.value.some(
+        (item) => item.assistant_id === selectedAssistantId.value,
+      )
+    ) {
+      const preferred =
+        assistants.value.find((item) => item.graph_id === "main_agent") ||
+        assistants.value[0];
+      selectedAssistantId.value = preferred?.assistant_id || "";
+    }
+    statusText.value = "就绪";
+  } catch (err) {
+    assistants.value = [];
+    errorText.value = `连接 Agent Server 失败：${err.message}`;
+    statusText.value = "未连接";
+  } finally {
+    loadingAssistants.value = false;
+  }
+}
+
+function onBaseUrlChange() {
+  localStorage.setItem("ecom.apiBaseUrl", apiBaseUrl.value);
+  loadAssistants();
+}
+
+function selectAssistant(item) {
+  if (running.value) return;
+  selectedAssistantId.value = item.assistant_id;
+  localStorage.setItem("ecom.assistantId", item.assistant_id);
+}
+
+function newThread() {
+  if (running.value) return;
+  threadId.value = "";
+  messages.value = [];
+  turnSummary.value = [];
+  processOverrides.value = {};
+  pendingInterrupt.value = null;
+  runId.value = "";
+  errorText.value = "";
+  statusText.value = "已新建会话";
+}
+
+async function copyThreadId() {
+  if (!threadId.value) return;
+  try {
+    await navigator.clipboard.writeText(threadId.value);
+    copied.value = true;
+    setTimeout(() => {
+      copied.value = false;
+    }, 1500);
+  } catch {
+    // ignore
+  }
+}
+
+function useSuggestion(text) {
+  draft.value = text;
+  nextTick(() => {
+    composerEl.value?.focus();
+  });
+}
+
+function findInterrupt(data) {
+  if (!data || typeof data !== "object") return null;
+  const raw = data.__interrupt__;
+  if (Array.isArray(raw) && raw.length) {
+    const first = raw[0];
+    if (first && typeof first === "object" && "value" in first) {
+      return { id: first.id ?? null, value: first.value };
+    }
+    return { id: null, value: first };
+  }
+  if (data.type === "human_input_required") {
+    return { id: null, value: data };
+  }
+  return null;
+}
+
+function describeUpdate(data) {
+  if (!data || typeof data !== "object") return "";
+  const keys = Object.keys(data);
+  if (keys.includes("tools")) return "执行工具中…";
+  if (keys.includes("model")) return "模型回复中…";
+  if (keys.includes("agent")) return "整理结果中…";
+  return "";
+}
+
+async function runStream(extraBody) {
+  const body = {
+    assistant_id: selectedAssistantId.value,
+    stream_mode: ["updates", "values"],
+    stream_subgraphs: false,
+    ...extraBody,
+  };
+  if (!body.assistant_id) {
+    throw new Error("未选择助手，请先连接 Agent Server 并选择 Agent");
+  }
+  pendingInterrupt.value = null;
+  let seenInterrupt = null;
+
+  await streamRun(apiBaseUrl.value, threadId.value, body, {
+    onEvent: ({ event, data }) => {
+      if (event === "metadata" && data && typeof data === "object") {
+        if (data.run_id) runId.value = data.run_id;
+        statusText.value = "运行中…";
+        return;
+      }
+      if (event === "error") {
+        const detail =
+          data?.message || (typeof data === "string" ? data : prettyText(data));
+        errorText.value = `运行出错：${detail}`;
+        return;
+      }
+      const interrupt = findInterrupt(data);
+      if (interrupt && !seenInterrupt) seenInterrupt = interrupt;
+
+      if (
+        event === "values" &&
+        data &&
+        typeof data === "object" &&
+        Array.isArray(data.messages)
+      ) {
+        messages.value = data.messages;
+        if (Array.isArray(data.turn_summary)) {
+          turnSummary.value = data.turn_summary;
+        }
+        return;
+      }
+      if (event === "updates") {
+        const hint = describeUpdate(data);
+        if (hint) statusText.value = hint;
+      }
+    },
+  });
+
+  try {
+    const state = await getThreadState(apiBaseUrl.value, threadId.value);
+    if (state?.values?.messages) {
+      messages.value = state.values.messages;
+    }
+    if (Array.isArray(state?.values?.turn_summary)) {
+      turnSummary.value = state.values.turn_summary;
+    }
+    const interrupts = Array.isArray(state?.interrupts)
+      ? state.interrupts
+      : [];
+    if (interrupts.length) {
+      pendingInterrupt.value = interrupts[0];
+      statusText.value = "等待人工确认";
+    } else if (seenInterrupt) {
+      pendingInterrupt.value = seenInterrupt;
+      statusText.value = "等待人工确认";
+    } else {
+      statusText.value = "已完成";
+    }
+  } catch {
+    if (seenInterrupt) {
+      pendingInterrupt.value = seenInterrupt;
+      statusText.value = "等待人工确认";
+    } else {
+      statusText.value = "已完成";
+    }
+  }
+}
+
+async function sendMessage(text) {
+  const content = String(text ?? "").trim();
+  if (!content || running.value) return;
+  errorText.value = "";
+  running.value = true;
+  draft.value = "";
+  resetComposerHeight();
+  statusText.value = "创建会话…";
+  try {
+    if (!threadId.value) {
+      const thread = await createThread(apiBaseUrl.value);
+      threadId.value = thread.thread_id;
+    }
+    messages.value = [
+      ...messages.value,
+      { type: "human", content, _local: true },
+    ];
+    statusText.value = "思考中…";
+    await runStream({
+      input: { messages: [{ role: "human", content }] },
+    });
+  } catch (err) {
+    errorText.value = err.message || String(err);
+    statusText.value = "请求失败";
+  } finally {
+    running.value = false;
+  }
+}
+
+async function handleInterruptResolve(resumeValue) {
+  pendingInterrupt.value = null;
+  if (running.value) return;
+  running.value = true;
+  errorText.value = "";
+  statusText.value = "提交人工确认…";
+  try {
+    await runStream({ command: { resume: resumeValue } });
+  } catch (err) {
+    errorText.value = err.message || String(err);
+    statusText.value = "恢复失败";
+  } finally {
+    running.value = false;
+  }
+}
+
+function resetComposerHeight() {
+  nextTick(() => {
+    if (composerEl.value) composerEl.value.style.height = "auto";
+  });
+}
+
+function autoGrow(event) {
+  const el = event.target;
+  el.style.height = "auto";
+  el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
+}
+
+function onComposerKeydown(event) {
+  if (event.key !== "Enter") return;
+  if (event.shiftKey || event.isComposing) return;
+  event.preventDefault();
+  sendMessage(draft.value);
+}
+
+function scrollToBottom() {
+  nextTick(() => {
+    if (chatEl.value) {
+      chatEl.value.scrollTop = chatEl.value.scrollHeight;
+    }
+  });
+}
+
+watch([messages, running, pendingInterrupt], scrollToBottom, { deep: true });
+
+onMounted(() => {
+  loadAssistants();
+});
+</script>
+
+<template>
+  <n-config-provider :theme-overrides="themeOverrides" abstract>
+    <div class="app">
+      <!-- 左侧栏 -->
+      <aside class="sidebar">
+        <div class="brand">
+          <div class="brand-logo">
+            <Sparkles :size="20" />
+          </div>
+          <div class="brand-text">
+            <div class="brand-name">抖店 Agent</div>
+            <div class="brand-sub">Douyin Shop Console</div>
+          </div>
+        </div>
+
+        <n-button
+          type="primary"
+          block
+          size="large"
+          class="new-chat-btn"
+          :disabled="running"
+          @click="newThread"
+        >
+          <template #icon>
+            <Plus :size="18" />
+          </template>
+          新建会话
+        </n-button>
+
+        <div class="side-section">
+          <div class="side-label">选择助手</div>
+          <div class="assistant-list">
+            <button
+              v-for="item in assistants"
+              :key="item.assistant_id"
+              type="button"
+              class="assistant-card"
+              :class="[
+                `tint-${metaFor(item).tint}`,
+                { active: item.assistant_id === selectedAssistantId },
+              ]"
+              :disabled="running"
+              @click="selectAssistant(item)"
+            >
+              <span class="assistant-icon">
+                <component :is="metaFor(item).icon" :size="18" />
+              </span>
+              <span class="assistant-info">
+                <span class="assistant-name">{{ metaFor(item).title }}</span>
+                <span class="assistant-desc">{{ metaFor(item).desc }}</span>
+              </span>
+              <Check
+                v-if="item.assistant_id === selectedAssistantId"
+                :size="15"
+                class="assistant-check"
+              />
+            </button>
+            <div v-if="!assistants.length" class="assistant-empty">
+              {{ loadingAssistants ? "连接中…" : "暂无可用助手" }}
+            </div>
+          </div>
+        </div>
+
+        <div class="side-section">
+          <div class="side-label">连接设置</div>
+          <div class="server-box">
+            <div class="server-row">
+              <Server :size="14" />
+              <span>Agent Server</span>
+            </div>
+            <n-input
+              v-model:value="apiBaseUrl"
+              size="small"
+              placeholder="http://127.0.0.1:2024"
+              @change="onBaseUrlChange"
+            />
+            <div class="server-status">
+              <span
+                class="dot"
+                :class="assistants.length ? 'ok' : 'bad'"
+              ></span>
+              <span class="server-status-text">
+                {{
+                  assistants.length
+                    ? `已连接 · ${assistants.length} 个助手`
+                    : "未连接"
+                }}
+              </span>
+              <button
+                type="button"
+                class="link-btn"
+                :disabled="loadingAssistants"
+                @click="loadAssistants"
+              >
+                <RefreshCw
+                  :size="12"
+                  :class="{ spin: loadingAssistants }"
+                />
+                刷新
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="sidebar-spacer"></div>
+
+        <div v-if="threadId" class="side-footer">
+          <div class="side-label">当前会话</div>
+          <div class="thread-chip" :title="threadId">
+            <span class="thread-id-text">{{ threadId }}</span>
+            <button
+              type="button"
+              class="icon-ghost"
+              title="复制 thread_id"
+              @click="copyThreadId"
+            >
+              <component :is="copied ? Check : Copy" :size="14" />
+            </button>
+          </div>
+        </div>
+      </aside>
+
+      <!-- 主区域 -->
+      <main class="main">
+        <header class="chat-header">
+          <div class="chat-title">
+            <div class="chat-title-row">
+              <h1>{{ currentMeta.title }}</h1>
+              <span v-if="selectedAssistant" class="graph-chip">
+                {{ selectedAssistant.graph_id }}
+              </span>
+            </div>
+            <p>{{ currentMeta.desc }}</p>
+          </div>
+          <div class="chat-header-right">
+            <span class="status-pill" :class="statusKind">
+              <span class="dot"></span>
+              {{ statusText }}
+            </span>
+          </div>
+        </header>
+
+        <div v-if="errorText" class="error-toast">
+          <AlertCircle :size="16" />
+          <span>{{ errorText }}</span>
+          <button
+            type="button"
+            class="icon-ghost"
+            @click="errorText = ''"
+          >
+            <X :size="14" />
+          </button>
+        </div>
+
+        <div ref="chatEl" class="messages">
+          <div class="messages-inner">
+            <div v-if="!turns.length" class="welcome">
+              <div class="welcome-glow"></div>
+              <div class="welcome-badge">
+                <Sparkles :size="26" />
+              </div>
+              <h2>开始和你的抖店 Agent 对话</h2>
+              <p class="welcome-sub">
+                商品查询、改价改库存、上下架、订单发货，一句话就能操作。
+                涉及关键信息时会先让你逐个确认，避免误操作。
+              </p>
+              <div class="suggestions">
+                <button
+                  v-for="item in SUGGESTIONS"
+                  :key="item.title"
+                  type="button"
+                  class="suggestion"
+                  @click="useSuggestion(item.text)"
+                >
+                  <span class="suggestion-icon">
+                    <component :is="item.icon" :size="18" />
+                  </span>
+                  <span class="suggestion-info">
+                    <strong>{{ item.title }}</strong>
+                    <span>{{ item.text }}</span>
+                  </span>
+                  <ChevronRight :size="16" class="suggestion-arrow" />
+                </button>
+              </div>
+            </div>
+
+            <div v-for="turn in turns" :key="turn.key" class="turn">
+              <!-- 用户消息 -->
+              <div v-if="turn.user" class="msg-row user">
+                <div class="bubble user-bubble">{{ turn.user }}</div>
+              </div>
+
+              <!-- 思考过程（工具调用 / 返回），执行中展开，完成后收起，可通过开关查看 -->
+              <div v-if="turn.steps.length" class="msg-row assistant process-row">
+                <div
+                  class="avatar ai-avatar"
+                  :class="{ thinking: isTurnActive(turn.index) }"
+                >
+                  <Sparkles :size="17" />
+                </div>
+                <div class="assistant-content">
+                  <div
+                    class="process-card"
+                    :class="{ open: isProcessOpen(turn, turn.index) }"
+                  >
+                    <button
+                      type="button"
+                      class="process-head"
+                      @click="toggleProcess(turn, turn.index)"
+                    >
+                      <span class="process-leading">
+                        <Loader2
+                          v-if="isTurnActive(turn.index)"
+                          :size="15"
+                          class="spin"
+                        />
+                        <Brain v-else :size="15" />
+                      </span>
+                      <span class="process-title">
+                        <span class="process-name">
+                          {{
+                            isTurnActive(turn.index)
+                              ? "正在思考中…"
+                              : "思考过程"
+                          }}
+                        </span>
+                        <span class="process-sub">
+                          {{ turn.steps.length }} 步 ·
+                          {{ turn.processSummary }}
+                        </span>
+                      </span>
+                      <span
+                        class="process-switch"
+                        :class="{ on: isProcessOpen(turn, turn.index) }"
+                        role="switch"
+                        :aria-checked="isProcessOpen(turn, turn.index)"
+                        :title="
+                          isProcessOpen(turn, turn.index)
+                            ? '收起思考过程'
+                            : '显示思考过程'
+                        "
+                      >
+                        <span class="switch-knob"></span>
+                      </span>
+                    </button>
+
+                    <div
+                      v-if="isProcessOpen(turn, turn.index)"
+                      class="process-body"
+                    >
+                      <div
+                        v-for="(step, stepIndex) in turn.steps"
+                        :key="step.key || stepIndex"
+                        class="process-step"
+                        :class="[step.kind, step.kind === 'tool' ? step.status : '']"
+                      >
+                        <template v-if="step.kind === 'thought'">
+                          <span class="step-dot thought"></span>
+                          <div class="step-main">
+                            <p class="step-thought">{{ step.text }}</p>
+                          </div>
+                        </template>
+                        <template v-else>
+                          <span class="step-dot" :class="step.status"></span>
+                          <div class="step-main">
+                            <div class="step-head">
+                              <span class="tool-chip">
+                                <Wrench :size="12" />
+                                {{ step.name }}
+                              </span>
+                              <span class="step-status" :class="step.status">
+                                <Loader2
+                                  v-if="
+                                    step.status === 'pending' &&
+                                    isTurnActive(turn.index)
+                                  "
+                                  :size="12"
+                                  class="spin"
+                                />
+                                <CircleCheck
+                                  v-else-if="step.status === 'success'"
+                                  :size="13"
+                                />
+                                <CircleX
+                                  v-else-if="step.status === 'error'"
+                                  :size="13"
+                                />
+                                {{
+                                  step.status === "pending"
+                                    ? isTurnActive(turn.index)
+                                      ? "执行中"
+                                      : "未返回"
+                                    : step.status === "error"
+                                      ? "失败"
+                                      : "完成"
+                                }}
+                              </span>
+                            </div>
+                            <details
+                              v-if="
+                                step.args !== null && step.args !== undefined
+                              "
+                              class="step-details"
+                            >
+                              <summary>调用参数</summary>
+                              <pre class="step-code">{{ prettyText(step.args) }}</pre>
+                            </details>
+                            <details
+                              v-if="
+                                step.result !== null &&
+                                step.result !== undefined
+                              "
+                              class="step-details"
+                            >
+                              <summary>返回结果</summary>
+                              <pre class="step-code">{{
+                                prettyText(step.result)
+                              }}</pre>
+                            </details>
+                          </div>
+                        </template>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 最终回复：只显示后端 turn_summary 里的可见消息 -->
+              <div
+                v-for="(reply, replyIndex) in turn.replies"
+                :key="`${turn.key}-reply-${replyIndex}`"
+                class="msg-row assistant"
+              >
+                <div class="avatar ai-avatar">
+                  <Sparkles :size="17" />
+                </div>
+                <div class="assistant-content">
+                  <div
+                    class="bubble ai-bubble md-body"
+                    v-html="renderMarkdown(reply.content)"
+                  ></div>
+                </div>
+              </div>
+
+              <!-- 正在思考且尚未产生步骤和回复时的占位气泡 -->
+              <div
+                v-if="
+                  isTurnActive(turn.index) &&
+                  !turn.replies.length &&
+                  !turn.steps.length
+                "
+                class="msg-row assistant"
+              >
+                <div class="avatar ai-avatar">
+                  <Sparkles :size="17" />
+                </div>
+                <div class="bubble ai-bubble typing-bubble">
+                  <span class="typing-dots">
+                    <i></i><i></i><i></i>
+                  </span>
+                  <span class="typing-text">{{ statusText }}</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <footer class="composer-wrap">
+          <div class="composer-box" :class="{ disabled: running }">
+            <textarea
+              ref="composerEl"
+              v-model="draft"
+              rows="1"
+              class="composer-input"
+              placeholder="输入你要做的事，例如：把「超级无敌好用扳手」价格改成 2 元"
+              :disabled="running"
+              @input="autoGrow"
+              @keydown="onComposerKeydown"
+            ></textarea>
+            <div class="composer-bar">
+              <span class="composer-hint">
+                <kbd>Enter</kbd> 发送 · <kbd>Shift</kbd> + <kbd>Enter</kbd> 换行
+              </span>
+              <div class="composer-right">
+                <span v-if="selectedAssistant" class="agent-pill">
+                  <component
+                    :is="currentMeta.icon"
+                    :size="14"
+                    :class="{ spin: running }"
+                  />
+                  {{ currentMeta.title }}
+                </span>
+                <button
+                  type="button"
+                  class="send-btn"
+                  title="发送"
+                  aria-label="发送"
+                  :disabled="running || !draft.trim()"
+                  @click="sendMessage(draft)"
+                >
+                  <Loader2 v-if="running" :size="18" class="spin" />
+                  <ArrowUp v-else :size="18" />
+                </button>
+              </div>
+            </div>
+          </div>
+          <p class="composer-note">
+            价格、库存、商品 ID、物流单号等关键信息会先弹窗让你逐个确认，确认后才真正执行。
+          </p>
+        </footer>
+      </main>
+
+      <InterruptWizard
+        v-if="pendingInterrupt"
+        :interrupt="pendingInterrupt"
+        :submitting="running"
+        @resolve="handleInterruptResolve"
+      />
+    </div>
+  </n-config-provider>
+</template>

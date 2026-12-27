@@ -1,12 +1,47 @@
+import asyncio
+import asyncio
 import re
+import tempfile
+import time
+import uuid
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from playwright.async_api import Locator, Page, TimeoutError as PlaywrightTimeoutError
-from pydantic import BaseModel, Field, ValidationError
+import httpx
+
+from playwright.async_api import (
+    Error as PlaywrightError,
+    Locator,
+    Page,
+    TimeoutError as PlaywrightTimeoutError,
+)
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ecom_agent.browser_worker.session import BrowserSession
 from ecom_agent.browser_worker.settings import WorkerSettings
+
+DELIVERY_MODE_OPTIONS = ("现货", "预售", "现货预售混合")
+DELIVERY_TIME_OPTIONS = ("当日发", "次日发", "48小时")
+UPDATE_CONFIRM_NAMES = (
+    "确认修改",
+    "确认发布",
+    "仍要发布",
+    "继续发布",
+    "不修改，继续发布",
+    "确定发布",
+    "提交",
+    "确定",
+    "确认",
+    "发布",
+)
+ORDER_TAB_PENDING_SHIP = "待发货"
+ORDER_TAB_ALL = "全部订单"
+SHIP_METHOD_SELF = "自行寄件发货"
+SHIP_CONFIRM_NAMES = ("确认发货", "继续发货", "确定", "确认")
+PLATFORM_ERROR_PATTERN = re.compile(
+    r"失败|错误|不能|不可|无效|不合规|不正确|不存在|有误|非法|不合法|异常|超出|至少|最多|超时|请填写|请输入|请检查|请核实|格式"
+)
 
 
 class ActionError(RuntimeError):
@@ -23,6 +58,48 @@ class ListingDraftData(BaseModel):
     attributes: dict[str, str] = Field(default_factory=dict)
 
 
+class ListingSkuUpdateData(BaseModel):
+    sku_id: str | None = None
+    merchant_code: str | None = None
+    price: float | None = Field(default=None, gt=0)
+    stock: int | None = Field(default=None, ge=0)
+
+
+class ListingUpdateData(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    platform_item_id: str = Field(min_length=1)
+    title: str | None = None
+    short_title: str | None = None
+    delivery_mode: str | None = None
+    delivery_time: str | None = None
+    price: float | None = Field(default=None, gt=0)
+    stock: int | None = Field(default=None, ge=0)
+    skus: list[ListingSkuUpdateData] | None = None
+    confirm: bool = False
+
+
+class ListingCreateData(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    title: str = Field(min_length=1)
+    short_title: str | None = None
+    price: float | None = Field(default=None, gt=0)
+    stock: int | None = Field(default=None, ge=0)
+    delivery_mode: str | None = None
+    delivery_time: str | None = None
+    main_images: list[str] = Field(default_factory=list)
+    detail_images: list[str] = Field(default_factory=list)
+    confirm: bool = False
+
+
+class OrderShipData(BaseModel):
+    order_id: str = Field(min_length=1)
+    tracking_number: str = Field(min_length=1)
+    logistics_company: str = Field(min_length=1)
+    confirm: bool = False
+
+
 class BrowserActions:
     def __init__(self, session: BrowserSession, settings: WorkerSettings) -> None:
         self.session = session
@@ -37,6 +114,7 @@ class BrowserActions:
             "browser.click": self.browser_click,
             "browser.fill": self.browser_fill,
             "browser.inspect": self.browser_inspect,
+            "browser.upload": self.browser_upload,
             "shop.snapshot": self.shop_snapshot,
             "shop.login": self.shop_login,
             "shop.logout": self.shop_logout,
@@ -44,11 +122,18 @@ class BrowserActions:
             "listing.pending_review": self.listing_pending_review,
             "listing.rejected": self.listing_rejected,
             "listing.banned": self.listing_banned,
+            "listing.selling": self.listing_selling,
+            "listing.sold_out": self.listing_sold_out,
+            "listing.offline": self.listing_offline,
+            "listing.approved": self.listing_approved,
+            "listing.all": self.listing_all,
             "listing.create": self.listing_create,
             "listing.update": self.listing_update,
             "listing.publish": self.listing_publish,
             "listing.off_shelf": self.listing_off_shelf,
             "listing.on_shelf": self.listing_on_shelf,
+            "order.pending_ship": self.order_pending_ship,
+            "order.ship": self.order_ship,
         }
         handler = handlers.get(action)
         if handler is None:
@@ -80,12 +165,90 @@ class BrowserActions:
             await page.wait_for_timeout(1500)
         else:
             page = await self.session.get_page()
+        wait_text = payload.get("wait_text")
+        if isinstance(wait_text, str) and wait_text.strip():
+            try:
+                await page.wait_for_function(
+                    "text => (document.body.innerText || '').includes(text)",
+                    arg=wait_text.strip(),
+                    timeout=self.settings.timeout_ms,
+                )
+            except PlaywrightTimeoutError:
+                raise ActionError(f"等待页面出现文本“{wait_text}”超时") from None
+        if payload.get("scroll_through") is True:
+            # 部分区块使用 content-visibility:auto 或懒渲染，先滚动一遍让整页完成渲染
+            await page.evaluate(
+                """async () => {
+                    const step = Math.max(window.innerHeight * 0.8, 400);
+                    const height = Math.max(
+                        document.body.scrollHeight,
+                        document.documentElement.scrollHeight
+                    );
+                    for (let y = 0; y <= height; y += step) {
+                        window.scrollTo(0, y);
+                        await new Promise(resolve => setTimeout(resolve, 120));
+                    }
+                    window.scrollTo(0, 0);
+                    await new Promise(resolve => setTimeout(resolve, 300));
+                }"""
+            )
         include_html = payload.get("include_html") is True
         max_rows = payload.get("max_rows", 20)
         if isinstance(max_rows, bool) or not isinstance(max_rows, int) or max_rows < 1:
             raise ActionError("max_rows 必须是正整数")
         max_rows = min(max_rows, 100)
-        return await page.evaluate(
+        selector_result = None
+        selector = payload.get("selector")
+        if isinstance(selector, str) and selector.strip():
+            locator = page.locator(selector.strip())
+            selector_count = await locator.count()
+            items = []
+            summary = []
+            for index in range(min(selector_count, 60)):
+                summary.append(
+                    await locator.nth(index).evaluate(
+                        """el => ({
+                            tag: el.tagName,
+                            cls: String(el.className || '').slice(0, 140),
+                            text: (el.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 80),
+                            type: el.type || '',
+                            value: (typeof el.value === 'string' ? el.value : '').slice(0, 60),
+                            checked: !!el.checked,
+                            disabled: !!el.disabled,
+                        })"""
+                    )
+                )
+            for index in range(min(selector_count, 2)):
+                item = await locator.nth(index).evaluate(
+                    """el => {
+                        const compact = node => (node.innerText || '')
+                            .replace(/\\s+/g, ' ').trim();
+                        const ancestors = [];
+                        let node = el.parentElement;
+                        for (let i = 0; i < 5 && node; i += 1, node = node.parentElement) {
+                            ancestors.push({
+                                tag: node.tagName,
+                                cls: String(node.className || '').slice(0, 120),
+                                text: compact(node).slice(0, 140),
+                            });
+                        }
+                        return {
+                            tag: el.tagName,
+                            cls: String(el.className || '').slice(0, 160),
+                            text: compact(el).slice(0, 200),
+                            html: (el.outerHTML || '').slice(0, 20000),
+                            ancestors,
+                        };
+                    }"""
+                )
+                items.append(item)
+            selector_result = {
+                "selector": selector.strip(),
+                "count": selector_count,
+                "items": items,
+                "all": summary,
+            }
+        result = await page.evaluate(
             """({ includeHtml, maxRows }) => {
                 const compact = el => (el.innerText || '').replace(/\\s+/g, ' ').trim();
                 const visible = el => {
@@ -111,21 +274,140 @@ class BrowserActions:
                 );
                 const rows = rowEls.slice(0, maxRows).map(row => ({
                     text: compact(row).slice(0, 500),
+                    cells: Array.from(row.querySelectorAll('td.ecom-g-table-cell')).map(
+                        cell => compact(cell).slice(0, 200)
+                    ),
                     clickables: Array.from(row.querySelectorAll('button, a, [role=button]'))
                         .filter(visible)
                         .filter(el => compact(el).length > 0)
                         .map(elementInfo)
                         .slice(0, 30),
                 }));
+                const formItemOf = el => el.closest(
+                    '.ecom-g-form-item, [class*="form-item"], [class*="FormItem"]'
+                );
                 const inputs = Array.from(document.querySelectorAll('input, textarea'))
                     .filter(visible)
-                    .map(el => ({
-                        tag: el.tagName,
-                        type: el.type || '',
-                        placeholder: el.placeholder || '',
-                        cls: String(el.className || '').slice(0, 120),
-                    }))
-                    .slice(0, 30);
+                    .map(el => {
+                        const item = formItemOf(el);
+                        const label = item
+                            ? item.querySelector('label, [class*="label"]')
+                            : null;
+                        const info = {
+                            tag: el.tagName,
+                            type: el.type || '',
+                            placeholder: el.placeholder || '',
+                            value: el.type === 'password' ? '' : String(el.value || '').slice(0, 120),
+                            label: label ? compact(label).slice(0, 40) : '',
+                            item_text: item ? compact(item).slice(0, 120) : '',
+                            cls: String(el.className || '').slice(0, 120),
+                            disabled: !!el.disabled,
+                            maxlength: el.getAttribute('maxlength') || '',
+                        };
+                        if (includeHtml) {
+                            const chain = [];
+                            let node = el.parentElement;
+                            for (let i = 0; i < 6 && node; i += 1, node = node.parentElement) {
+                                chain.push({
+                                    tag: node.tagName,
+                                    cls: String(node.className || '').slice(0, 100),
+                                    text: compact(node).slice(0, 100),
+                                });
+                            }
+                            info.ancestors = chain;
+                            info.html = el.outerHTML.slice(0, 500);
+                        }
+                        return info;
+                    })
+                    .slice(0, 120);
+                const selects = Array.from(document.querySelectorAll('[class*="select"]'))
+                    .filter(visible)
+                    .filter(el => {
+                        const cls = String(el.className || '');
+                        if (!/select/.test(cls)) return false;
+                        const child = el.querySelector('[class*="select"]');
+                        return !child;
+                    })
+                    .map(el => {
+                        const item = formItemOf(el);
+                        const label = item
+                            ? item.querySelector('label, [class*="label"]')
+                            : null;
+                        return {
+                            cls: String(el.className || '').slice(0, 120),
+                            text: compact(el).slice(0, 80),
+                            label: label ? compact(label).slice(0, 40) : '',
+                            item_text: item ? compact(item).slice(0, 160) : '',
+                        };
+                    })
+                    .slice(0, 60);
+                const checkedControls = Array.from(document.querySelectorAll(
+                    '[class*="checked"], [class*="Checked"], [class*="active"]'
+                ))
+                    .filter(visible)
+                    .filter(el => /radio|checkbox|switch/i.test(String(el.className || '')))
+                    .map(el => {
+                        const item = formItemOf(el);
+                        const label = item
+                            ? item.querySelector('label, [class*="label"]')
+                            : null;
+                        return {
+                            cls: String(el.className || '').slice(0, 120),
+                            text: compact(el).slice(0, 60),
+                            label: label ? compact(label).slice(0, 40) : '',
+                            item_text: item ? compact(item).slice(0, 160) : '',
+                        };
+                    })
+                    .slice(0, 40);
+                const tables = Array.from(document.querySelectorAll('table'))
+                    .filter(visible)
+                    .map(table => {
+                        const info = {
+                            cls: String(table.className || '').slice(0, 120),
+                            headers: Array.from(table.querySelectorAll('thead th, thead td')).map(compact),
+                            row_count: table.querySelectorAll('tbody tr').length,
+                            rows: Array.from(table.querySelectorAll('tbody tr'))
+                                .slice(0, maxRows)
+                                .map(tr => ({
+                                    text: compact(tr).slice(0, 300),
+                                    cells: Array.from(tr.querySelectorAll('td')).map(
+                                        td => compact(td).slice(0, 120)
+                                    ),
+                                    inputs: Array.from(tr.querySelectorAll('input')).map(
+                                        input => String(input.value || '').slice(0, 80)
+                                    ),
+                                })),
+                        };
+                        if (includeHtml) info.html = table.outerHTML.slice(0, 4000);
+                        return info;
+                    })
+                    .slice(0, 8);
+                const inputRows = Array.from(
+                    document.querySelectorAll('[class*="row"], [role=row]')
+                )
+                    .filter(visible)
+                    .filter(el => {
+                        const inputs = Array.from(el.querySelectorAll('input')).filter(visible);
+                        return inputs.length >= 2 && inputs.length <= 40;
+                    })
+                    .map(el => {
+                        const info = {
+                            tag: el.tagName,
+                            cls: String(el.className || '').slice(0, 160),
+                            text: compact(el).slice(0, 300),
+                            inputs: Array.from(el.querySelectorAll('input'))
+                                .filter(visible)
+                                .map(input => ({
+                                    value: String(input.value || '').slice(0, 80),
+                                    placeholder: input.placeholder || '',
+                                    cls: String(input.className || '').slice(0, 100),
+                                    disabled: !!input.disabled,
+                                })),
+                        };
+                        if (includeHtml) info.html = el.outerHTML.slice(0, 3000);
+                        return info;
+                    })
+                    .slice(0, 10);
                 const buttons = Array.from(
                     document.querySelectorAll('button, [role=button], a')
                 )
@@ -161,6 +443,53 @@ class BrowserActions:
                     .slice(0, 6);
                 const totalEl = document.querySelector('.ecom-g-pagination-total-text');
                 const activeEl = document.querySelector('.ecom-g-pagination-item-active');
+                const tabWords = /^(全部|售卖中|已售罄|已下架|已封禁|审核中|审核驳回|审核通过|编辑记录|草稿箱|回收站)/;
+                const tabs = Array.from(
+                    document.querySelectorAll('[role=tab], [class*="tab"], [class*="Tab"]')
+                )
+                    .filter(visible)
+                    .filter(el => {
+                        const t = compact(el);
+                        return t.length > 0 && t.length <= 20 && tabWords.test(t);
+                    })
+                    .map(el => ({
+                        tag: el.tagName,
+                        cls: String(el.className || '').slice(0, 200),
+                        text: compact(el).slice(0, 40),
+                        html: el.outerHTML.slice(0, 400),
+                    }))
+                    .slice(0, 60);
+                const fileInputs = Array.from(
+                    document.querySelectorAll('input[type=file]')
+                ).map((el, index) => {
+                    const container = el.closest(
+                        '[class*="upload"], [class*="Upload"], li, section, div'
+                    );
+                    let node = el.parentElement;
+                    let contextText = '';
+                    const chain = [];
+                    for (let i = 0; i < 8 && node; i += 1, node = node.parentElement) {
+                        const text = compact(node);
+                        chain.push({
+                            tag: node.tagName,
+                            cls: String(node.className || '').slice(0, 80),
+                            text: text.slice(0, 100),
+                        });
+                        if (!contextText && text.length > 6) {
+                            contextText = text.slice(0, 160);
+                        }
+                    }
+                    return {
+                        index,
+                        accept: el.getAttribute('accept') || '',
+                        multiple: !!el.multiple,
+                        disabled: !!el.disabled,
+                        cls: String(el.className || '').slice(0, 120),
+                        context: contextText,
+                        chain,
+                        html: el.outerHTML.slice(0, 300),
+                    };
+                });
                 return {
                     url: location.href,
                     title: document.title,
@@ -168,8 +497,14 @@ class BrowserActions:
                     row_count: rowEls.length,
                     rows,
                     inputs,
+                    file_inputs: fileInputs,
+                    selects,
+                    checked_controls: checkedControls,
+                    tables,
+                    input_rows: inputRows,
                     buttons,
                     dialogs,
+                    tabs,
                     pagination: {
                         total_text: totalEl ? compact(totalEl) : null,
                         active_page: activeEl ? compact(activeEl) : null,
@@ -179,7 +514,30 @@ class BrowserActions:
             }""",
             {"includeHtml": include_html, "maxRows": max_rows},
         )
+        if selector_result is not None:
+            result["selector_result"] = selector_result
+        return result
 
+
+    async def browser_upload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """调试用：给文件输入框设置本地文件（selector 为空时按文件输入框序号）。"""
+        page = await self.session.get_page()
+        files = payload.get("files")
+        if not isinstance(files, list) or not files or not all(
+            isinstance(item, str) for item in files
+        ):
+            raise ActionError("browser.upload 的 files 必须是非空字符串数组")
+        selector = payload.get("selector")
+        index = payload.get("index")
+        if selector:
+            locator = await self._visible_single(page.locator(selector), "文件输入框")
+        elif isinstance(index, int) and index >= 0:
+            locator = page.locator('input[type="file"]').nth(index)
+        else:
+            raise ActionError("browser.upload 需要 selector 或 index")
+        await locator.set_input_files(files)
+        await page.wait_for_timeout(1500)
+        return {"url": page.url, "files": files, "uploaded": True}
 
     async def browser_click(self, payload: dict[str, Any]) -> dict[str, Any]:
         selector = self._required_string(payload, "selector")
@@ -275,6 +633,47 @@ class BrowserActions:
             self.settings.banned_list_url, "已封禁", payload
         )
 
+    async def listing_selling(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return await self._listing_review_list(
+            self.settings.selling_list_url, "售卖中", payload
+        )
+
+    async def listing_sold_out(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return await self._listing_review_list(
+            self.settings.sold_out_list_url, "已售罄", payload
+        )
+
+    async def listing_offline(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return await self._listing_review_list(
+            self.settings.off_shelf_list_url, "已下架", payload
+        )
+
+    async def listing_approved(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return await self._listing_review_list(
+            self.settings.passed_list_url, "审核通过", payload
+        )
+
+    async def listing_all(self, payload: dict[str, Any]) -> dict[str, Any]:
+        status = payload.get("status")
+        if isinstance(status, str):
+            status = status.strip()
+        status_urls = {
+            "已下架": self.settings.off_shelf_list_url,
+            "售卖中": self.settings.selling_list_url,
+            "已售罄": self.settings.sold_out_list_url,
+            "审核中": self.settings.pending_review_list_url,
+            "审核驳回": self.settings.rejected_list_url,
+            "已封禁": self.settings.banned_list_url,
+            "审核通过": self.settings.passed_list_url,
+        }
+        if status in status_urls:
+            return await self._listing_review_list(
+                status_urls[status], status, payload
+            )
+        return await self._listing_review_list(
+            self.settings.all_list_url, "全部", payload
+        )
+
     async def _listing_review_list(
         self, url: str, status_label: str, payload: dict[str, Any]
     ) -> dict[str, Any]:
@@ -282,6 +681,13 @@ class BrowserActions:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1:
             raise ActionError("max_pages 必须是正整数")
         max_pages = min(max_pages, 200)
+        status_filter = payload.get("status")
+        if status_filter is not None:
+            if not isinstance(status_filter, str):
+                raise ActionError("status 必须是字符串")
+            status_filter = status_filter.strip() or None
+            if status_filter == "全部":
+                status_filter = None
 
         page = await self.session.open(url)
         await self.session.ensure_authenticated()
@@ -306,6 +712,7 @@ class BrowserActions:
         items: list[dict[str, Any]] = []
         headers: list[str] = []
         total: int | None = None
+        total_read = 0
         pages_read = 0
         complete = False
 
@@ -314,10 +721,18 @@ class BrowserActions:
             page_headers, page_items, is_empty = await self._read_review_page(page)
             if page_headers:
                 headers = page_headers
+            total_read += len(page_items)
             for item in page_items:
-                if not item.get("status"):
+                if not item.get("status") and status_label != "全部":
                     item["status"] = status_label
-            items.extend(page_items)
+            if status_filter:
+                items.extend(
+                    item
+                    for item in page_items
+                    if status_filter in (item.get("status") or "")
+                )
+            else:
+                items.extend(page_items)
 
             total_text = ""
             total_locator = page.locator(".ecom-g-pagination-total-text")
@@ -371,17 +786,31 @@ class BrowserActions:
                 ) from None
 
         if total is None and complete:
-            total = len(items)
-        message = (
-            f"暂无{status_label}商品"
-            if not items
-            else f"共 {len(items)} 条{status_label}商品"
-        )
+            total = total_read
+        if status_filter:
+            message = (
+                f"共 {len(items)} 条状态包含“{status_filter}”的商品"
+                if items
+                else f"暂无状态包含“{status_filter}”的商品"
+            )
+            if total is not None:
+                message += f"（列表共 {total} 件商品）"
+        elif status_label == "全部":
+            message = (
+                f"共 {len(items)} 条商品" if items else "暂无商品"
+            )
+        else:
+            message = (
+                f"暂无{status_label}商品"
+                if not items
+                else f"共 {len(items)} 条{status_label}商品"
+            )
         if not complete:
             message += "（达到页数上限，可能还有更多）"
         return {
             "url": page.url,
             "status_label": status_label,
+            "status_filter": status_filter,
             "headers": headers,
             "total": total,
             "count": len(items),
@@ -414,7 +843,12 @@ class BrowserActions:
                     })),
                     images: Array.from(cell.querySelectorAll('img')).map(
                         img => img.getAttribute('src') || img.src
+                    ),
+                    clickables: Array.from(
+                        cell.querySelectorAll('button, a, [role=button]')
                     )
+                        .map(el => (el.innerText || '').replace(/\\s+/g, ' ').trim())
+                        .filter(text => text.length > 0)
                 })));
                 const bodyText = document.body.innerText || '';
                 const empty = !!document.querySelector('table.ecom-g-table-empty')
@@ -441,6 +875,37 @@ class BrowserActions:
         stock_index = column_index("总库存", "库存")
         sales_index = column_index("总销量", "销量")
         quality_index = column_index("质量分")
+        action_index = column_index("操作")
+
+        status_words = (
+            "审核驳回",
+            "审核通过",
+            "已封禁",
+            "已售罄",
+            "已下架",
+            "售卖中",
+            "审核中",
+            "待审核",
+            "已驳回",
+            "草稿",
+        )
+
+        def status_from_cells(cells: list[dict[str, Any]]) -> str | None:
+            """全部商品页没有独立状态列，从非商品信息列中解析状态词。"""
+            for idx, cell in enumerate(cells):
+                if idx == info_index:
+                    continue
+                for word in status_words:
+                    if word in cell["text"]:
+                        return word
+            return None
+
+        def dedupe(values: list[str]) -> list[str]:
+            result: list[str] = []
+            for value in values:
+                if value and value not in result:
+                    result.append(value)
+            return result
 
         items = []
         for cells in raw["rows"]:
@@ -464,12 +929,21 @@ class BrowserActions:
             if image_url and image_url.startswith("//"):
                 image_url = f"https:{image_url}"
 
+            status_value = (
+                cell_text(status_index)
+                if status_index is not None
+                else status_from_cells(cells)
+            )
             item: dict[str, Any] = {
                 "platform_item_id": id_match.group(1) if id_match else None,
                 "title": title or None,
                 "image_url": image_url,
-                "status": cell_text(status_index) or None,
+                "status": status_value or None,
             }
+            if action_index is not None and action_index < len(cells):
+                item["available_actions"] = dedupe(
+                    cells[action_index]["clickables"]
+                )
             if reason_index is not None:
                 item["rejection_reason"] = cell_text(reason_index) or None
                 item["rule_links"] = (
@@ -498,17 +972,1524 @@ class BrowserActions:
         return headers, items, is_empty
 
     async def listing_create(self, payload: dict[str, Any]) -> dict[str, Any]:
-        self._validate_draft(payload)
-        raise ActionError(
-            "商品创建功能尚未完成自动化表单校准，暂不支持通过工具创建商品"
+        self._require_confirm(payload)
+        try:
+            data = ListingCreateData.model_validate(payload)
+        except ValidationError as exc:
+            raise ActionError(f"商品创建参数无效：{exc}") from exc
+
+        stages: list[str] = []
+        errors: list[str] = []
+        title = data.title.strip()
+        weight = self._char_weight(title)
+        if not 15 <= weight <= 60:
+            errors.append(
+                f"商品标题需为 15-60 个字符（8-30 个汉字），当前为 {weight} 个字符"
+            )
+        if not data.main_images:
+            errors.append("缺少商品主图：main_images 至少需要 1 张（本地路径或图片 URL）")
+        if not data.detail_images:
+            errors.append(
+                "缺少商品详情图：detail_images 至少需要 1 张（本地路径或图片 URL）"
+            )
+        if data.price is None:
+            errors.append("缺少售价：price 必填")
+        if data.stock is None:
+            errors.append("缺少库存：stock 必填")
+        if (
+            data.short_title is not None
+            and self._char_weight(data.short_title.strip()) > 24
+        ):
+            errors.append("导购短标题最多 24 个字符（12 个汉字）")
+        if (
+            data.delivery_mode is not None
+            and data.delivery_mode.strip() not in DELIVERY_MODE_OPTIONS
+        ):
+            errors.append(f"delivery_mode 仅支持：{'、'.join(DELIVERY_MODE_OPTIONS)}")
+        if (
+            data.delivery_time is not None
+            and data.delivery_time.strip() not in DELIVERY_TIME_OPTIONS
+        ):
+            errors.append(f"delivery_time 仅支持：{'、'.join(DELIVERY_TIME_OPTIONS)}")
+        if errors:
+            return {
+                "status": "failed",
+                "verified": False,
+                "stage": "precheck",
+                "errors": errors,
+                "stages": stages,
+                "message": "创建参数校验未通过：" + "；".join(errors),
+            }
+
+        try:
+            main_files = await self._resolve_upload_files(data.main_images, "商品主图")
+            detail_files = await self._resolve_upload_files(
+                data.detail_images, "商品详情图"
+            )
+        except ActionError as exc:
+            return {
+                "status": "failed",
+                "verified": False,
+                "stage": "images",
+                "errors": [str(exc)],
+                "stages": stages,
+                "message": str(exc),
+            }
+
+        page = await self.session.open(self.settings.create_url)
+        await self.session.ensure_authenticated()
+        try:
+            await page.locator('input[placeholder*="60个字符"]').first.wait_for(
+                state="visible", timeout=15_000
+            )
+        except PlaywrightTimeoutError:
+            raise ActionError("创建页未找到商品标题输入框，页面可能已改版") from None
+
+        containers = page.locator(".styles_mainUpload__Fcffn")
+        if await containers.count() < 2:
+            raise ActionError("创建页未找到商品主图/详情图上传区块，页面可能已改版")
+        await containers.nth(0).locator('input[type="file"]').first.set_input_files(
+            main_files
         )
+        await self._wait_for_upload_preview(page, containers.nth(0), "商品主图")
+        stages.append(f"已上传商品主图 {len(main_files)} 张")
+        await containers.nth(1).locator('input[type="file"]').first.set_input_files(
+            detail_files
+        )
+        await self._wait_for_upload_preview(page, containers.nth(1), "商品详情图")
+        stages.append(f"已上传商品详情图 {len(detail_files)} 张")
+
+        title_input = await self._visible_single(
+            page.locator('input[placeholder*="60个字符"]'), "商品标题输入框"
+        )
+        await title_input.scroll_into_view_if_needed()
+        await title_input.fill(title)
+        await title_input.blur()
+        if (await title_input.input_value()).strip() != title:
+            raise ActionError("商品标题写入后回读不一致，未继续创建")
+
+        category_text = await self._pick_recommended_category(page)
+        if category_text:
+            stages.append(f"已选择类目：{category_text}")
+
+        continue_btn = page.locator("button").filter(
+            has_text=re.compile(r"确认信息\s*[，,]?\s*继续生成")
+        )
+        deadline = time.monotonic() + 20
+        clicked = False
+        last_disabled = True
+        while time.monotonic() < deadline:
+            await asyncio.sleep(0.4)
+            try:
+                target_continue = await self._visible_single(
+                    continue_btn, "「确认信息，继续生成」按钮"
+                )
+                last_disabled = await target_continue.is_disabled()
+                if last_disabled:
+                    continue
+                try:
+                    await target_continue.scroll_into_view_if_needed(timeout=4_000)
+                    await target_continue.click(timeout=4_000)
+                    clicked = True
+                    break
+                except PlaywrightError:
+                    await asyncio.sleep(0.4)
+                    continue
+            except (ActionError, PlaywrightError):
+                await asyncio.sleep(0.4)
+                continue
+        if not clicked:
+            if last_disabled:
+                raise ActionError(
+                    "「确认信息，继续生成」按钮仍为不可点击状态，"
+                    "可能仍有必填项（主图 / 详情 / 标题 / 类目）未满足"
+                )
+            raise ActionError("「确认信息，继续生成」按钮点击失败，页面可能持续刷新或已改版")
+
+        step2 = await self._wait_for_create_step2(page, timeout_ms=90_000)
+        if not step2["ready"]:
+            details = list(step2.get("errors") or []) or list(
+                step2.get("toasts") or []
+            )
+            dialogs = step2.get("dialogs") or []
+            if dialogs:
+                details.extend(f"弹窗：{dialog['text']}" for dialog in dialogs)
+            if not details:
+                details = [
+                    "点击「确认信息，继续生成」后长时间未进入商品信息表单，"
+                    "可能生成超时或页面流程改版"
+                ]
+            return {
+                "status": "failed",
+                "verified": False,
+                "stage": "continue_generate",
+                "errors": details,
+                "stages": stages,
+                "save_feedback": step2,
+                "url": step2.get("url") or page.url,
+                "message": "继续生成未成功：" + "；".join(details),
+            }
+        stages.append("已进入商品信息表单")
+        await self._scroll_page_through(page)
+
+        step2_title = await self._visible_single(
+            page.locator('input[placeholder*="60个字符"]'), "商品标题输入框"
+        )
+        if (await step2_title.input_value()).strip() != title:
+            await step2_title.fill(title)
+            await step2_title.blur()
+            if (await step2_title.input_value()).strip() != title:
+                raise ActionError("商品信息表单中标题写入后回读不一致")
+
+        if data.short_title is not None:
+            short_title = data.short_title.strip()
+            short_input = await self._visible_single(
+                page.locator('input[placeholder*="建议填写简明准确的标题"]'),
+                "导购短标题输入框",
+            )
+            await short_input.scroll_into_view_if_needed()
+            await short_input.fill(short_title)
+            await short_input.blur()
+            if (await short_input.input_value()).strip() != short_title:
+                raise ActionError("导购短标题写入后回读不一致")
+            stages.append("已填写导购短标题")
+
+        if data.delivery_mode is not None:
+            await self._select_radio_option(
+                page, data.delivery_mode.strip(), "发货模式"
+            )
+            await page.wait_for_timeout(300)
+            stages.append(f"已选择发货模式：{data.delivery_mode.strip()}")
+        if data.delivery_time is not None:
+            await self._select_radio_option(
+                page, data.delivery_time.strip(), "现货发货时间"
+            )
+            stages.append(f"已选择现货发货时间：{data.delivery_time.strip()}")
+
+        price_input = await self._visible_single(
+            page.locator('input.ecom-g-input-number-input[placeholder="请输入"]'),
+            "售价输入框",
+        )
+        await price_input.scroll_into_view_if_needed()
+        expected_price_text = self._format_number(data.price)
+        await price_input.fill(expected_price_text)
+        await price_input.blur()
+        actual_price_raw = (await price_input.input_value()).strip()
+        if actual_price_raw != expected_price_text:
+            raise ActionError(
+                f"售价填写后回读为“{actual_price_raw}”，与期望值 {expected_price_text} 不一致"
+            )
+        stages.append(f"已填写售价：{expected_price_text} 元")
+
+        stock_input = await self._visible_single(
+            page.locator('input.ecom-g-input-number-input[placeholder="请输入库存"]'),
+            "现货库存输入框",
+        )
+        await stock_input.scroll_into_view_if_needed()
+        await stock_input.fill(str(data.stock))
+        await stock_input.blur()
+        actual_stock_raw = (await stock_input.input_value()).strip()
+        if actual_stock_raw != str(data.stock):
+            raise ActionError(
+                f"库存填写后回读为“{actual_stock_raw}”，与期望值 {data.stock} 不一致"
+            )
+        stages.append(f"已填写现货库存：{data.stock}")
+
+        publish = await self._visible_single(
+            page.locator("button").filter(has_text=re.compile(r"^\s*发布商品\s*$")),
+            "发布商品按钮",
+        )
+        await publish.scroll_into_view_if_needed()
+        await publish.click()
+        stages.append("已点击发布商品")
+        feedback = await self._wait_for_create_feedback(page, timeout_ms=45_000)
+
+        changes: dict[str, Any] = {
+            "title": title,
+            "short_title": data.short_title,
+            "price": data.price,
+            "stock": data.stock,
+            "delivery_mode": data.delivery_mode,
+            "delivery_time": data.delivery_time,
+            "main_images": len(main_files),
+            "detail_images": len(detail_files),
+            "category": category_text,
+        }
+        base_result = {
+            "stages": stages,
+            "changes": changes,
+            "save_feedback": feedback,
+            "url": feedback.get("url") or page.url,
+        }
+
+        if feedback["outcome"] in {
+            "validation_error",
+            "error_toast",
+            "dialog_unhandled",
+        }:
+            details = list(feedback.get("errors") or [])
+            if feedback.get("dialogs"):
+                details.extend(f"弹窗：{text}" for text in feedback["dialogs"])
+            if (
+                feedback["outcome"] == "dialog_unhandled"
+                and feedback.get("unhandled_dialog")
+                and not details
+            ):
+                details.append(f"出现无法自动处理的弹窗：{feedback['unhandled_dialog']}")
+            message = (
+                "商品创建未通过平台校验：" + "；".join(details)
+                if details
+                else "商品创建未成功"
+            )
+            return {
+                **base_result,
+                "status": "failed",
+                "verified": False,
+                "stage": "publish",
+                "errors": details or [message],
+                "message": message,
+            }
+
+        if feedback["outcome"] in {"success", "navigated"}:
+            product_id = self._extract_product_id(feedback.get("url") or page.url)
+            if not product_id:
+                try:
+                    product_id = await self._find_product_id_by_title(page, title)
+                except Exception:  # noqa: BLE001 - 列表回查失败不掩盖发布结果
+                    product_id = None
+            if product_id:
+                return {
+                    **base_result,
+                    "status": "completed",
+                    "verified": True,
+                    "stage": "done",
+                    "platform_item_id": product_id,
+                    "errors": [],
+                    "message": f"商品已发布并提交平台审核，平台商品 ID：{product_id}",
+                }
+            return {
+                **base_result,
+                "status": "unverified",
+                "verified": False,
+                "stage": "done",
+                "platform_item_id": None,
+                "errors": [],
+                "message": (
+                    "已观察到发布成功信号，但未在商品列表定位到新商品 ID；"
+                    "请人工核对商品管理列表，勿直接重复创建"
+                ),
+            }
+
+        return {
+            **base_result,
+            "status": "unverified",
+            "verified": False,
+            "stage": "publish",
+            "errors": [],
+            "message": (
+                "已点击发布商品，但未确认创建结果（等待超时）；"
+                "请先人工核对商品管理列表，勿直接重复创建"
+            ),
+        }
+
+    async def _resolve_upload_files(
+        self, values: list[str], label: str
+    ) -> list[str]:
+        paths: list[str] = []
+        temp_root = Path(tempfile.gettempdir()) / "ecom_agent_uploads"
+        for index, raw in enumerate(values):
+            value = str(raw).strip()
+            if not value:
+                continue
+            if re.match(r"^https?://", value, re.I):
+                temp_root.mkdir(parents=True, exist_ok=True)
+                try:
+                    async with httpx.AsyncClient(
+                        timeout=30, follow_redirects=True
+                    ) as client:
+                        response = await client.get(value)
+                        response.raise_for_status()
+                        content = response.content
+                except httpx.HTTPError as exc:
+                    raise ActionError(
+                        f"{label}第 {index + 1} 张图片下载失败：{value}（{exc}）"
+                    ) from exc
+                if not content:
+                    raise ActionError(f"{label}第 {index + 1} 张图片下载为空：{value}")
+                content_type = (response.headers.get("content-type") or "").lower()
+                match = re.search(r"\.(png|jpe?g|webp)(?:$|[?#])", value, re.I)
+                if match:
+                    suffix = "." + match.group(1).lower().replace("jpeg", "jpg")
+                elif "png" in content_type:
+                    suffix = ".png"
+                elif "webp" in content_type:
+                    suffix = ".webp"
+                else:
+                    suffix = ".jpg"
+                target = temp_root / f"{uuid.uuid4().hex}{suffix}"
+                target.write_bytes(content)
+                paths.append(str(target.resolve()))
+            else:
+                path = Path(value).expanduser()
+                if not path.is_file():
+                    raise ActionError(
+                        f"{label}第 {index + 1} 张图片本地文件不存在：{value}"
+                    )
+                paths.append(str(path.resolve()))
+        return paths
+
+    async def _read_create_page_snapshot(self, page: Page) -> dict[str, Any]:
+        try:
+            return await page.evaluate(
+                """() => {
+                    const compact = el => (el.innerText || '').replace(/\\s+/g, ' ').trim();
+                    const visible = el => {
+                        const rect = el.getBoundingClientRect();
+                        const style = getComputedStyle(el);
+                        return rect.width > 0 && rect.height > 0
+                            && style.display !== 'none'
+                            && style.visibility !== 'hidden'
+                            && style.opacity !== '0';
+                    };
+                    const dialogs = Array.from(
+                        document.querySelectorAll('[role=dialog], [class*=modal], [class*=Modal]')
+                    )
+                        .filter(visible)
+                        .filter(el => {
+                            const rect = el.getBoundingClientRect();
+                            return rect.width >= 120 && rect.height >= 60;
+                        })
+                        .map(el => ({
+                            text: compact(el).slice(0, 500),
+                            buttons: Array.from(
+                                el.querySelectorAll('button, [role=button], a')
+                            )
+                                .filter(visible)
+                                .map(compact)
+                                .filter(text => text.length > 0 && text.length <= 20)
+                                .slice(0, 15),
+                        }))
+                        .slice(0, 5);
+                    const toasts = Array.from(
+                        document.querySelectorAll(
+                            '.ecom-g-message, .ecom-g-message-notice-content, '
+                            + '.ecom-g-notification, [class*="toast"], '
+                            + '[class*="Toast"], [role=alert]'
+                        )
+                    )
+                        .filter(visible)
+                        .map(el => compact(el).slice(0, 200))
+                        .filter(text => text.length > 0);
+                    const errors = Array.from(
+                        document.querySelectorAll(
+                            '.ecom-g-form-item-explain-error, [class*="explain-error"]'
+                        )
+                    )
+                        .filter(visible)
+                        .map(el => compact(el).slice(0, 200))
+                        .filter(text => text.length > 0);
+                    return {
+                        url: location.href,
+                        dialogs,
+                        toasts: Array.from(new Set(toasts)),
+                        errors: Array.from(new Set(errors)),
+                        body_text: ((document.body && document.body.innerText) || '')
+                            .replace(/\\s+/g, ' ')
+                            .slice(0, 3000),
+                    };
+                }"""
+            )
+        except PlaywrightError:
+            return {
+                "url": page.url,
+                "dialogs": [],
+                "toasts": [],
+                "errors": [],
+                "body_text": "",
+            }
+
+    async def _wait_for_upload_preview(
+        self,
+        page: Page,
+        container: Locator,
+        label: str,
+        timeout_ms: int = 60_000,
+    ) -> None:
+        deadline = time.monotonic() + timeout_ms / 1000
+        while time.monotonic() < deadline:
+            await asyncio.sleep(0.5)
+            try:
+                text = (await container.inner_text()).strip()
+            except PlaywrightError:
+                text = ""
+            try:
+                image_count = await container.locator("img").count()
+            except PlaywrightError:
+                image_count = 0
+            if image_count > 0 or any(
+                keyword in text for keyword in ("清空", "编辑", "删除")
+            ):
+                return
+            snapshot = await self._read_create_page_snapshot(page)
+            bad = [
+                toast
+                for toast in snapshot.get("toasts") or []
+                if PLATFORM_ERROR_PATTERN.search(toast)
+            ]
+            if bad:
+                raise ActionError(f"{label}上传失败：{'；'.join(bad)}")
+        raise ActionError(f"{label}上传后未出现成功预览（可能格式/尺寸不符合要求或上传超时）")
+
+    async def _pick_recommended_category(self, page: Page) -> str | None:
+        manual = page.locator("button").filter(
+            has_text=re.compile(r"^\s*手动选择类目\s*$")
+        )
+        if not await manual.count():
+            return None
+        target_btn = await self._visible_single(manual, "手动选择类目按钮")
+        await target_btn.scroll_into_view_if_needed()
+        await target_btn.click()
+        modal = page.locator(".ecom-g-modal-wrap").first
+        try:
+            await modal.wait_for(state="visible", timeout=8_000)
+        except PlaywrightTimeoutError:
+            raise ActionError("点击手动选择类目后未出现类目选择弹窗") from None
+        tag = modal.locator(
+            ".style_recomTags__sFSTU .style_recomTag___PtuB"
+        ).first
+        try:
+            await tag.wait_for(state="visible", timeout=15_000)
+        except PlaywrightTimeoutError:
+            raise ActionError("类目选择弹窗未出现 AI 推荐类目，无法自动选择类目") from None
+        category_text = (await tag.inner_text()).strip()
+        await tag.click()
+        await page.wait_for_timeout(400)
+        confirm = modal.locator("button.ecom-g-btn-primary").filter(
+            has_text=re.compile(r"^\s*确认\s*$")
+        ).first
+        if not await confirm.count():
+            confirm = modal.locator("button").filter(
+                has_text=re.compile(r"^\s*确认\s*$")
+            ).first
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                if not await confirm.is_disabled():
+                    break
+            except PlaywrightError:
+                pass
+            await asyncio.sleep(0.2)
+        if await confirm.is_disabled():
+            raise ActionError("选择推荐类目后「确认」按钮仍不可点击")
+        await confirm.click()
+        try:
+            await modal.wait_for(state="hidden", timeout=8_000)
+        except PlaywrightTimeoutError:
+            pass
+        return category_text or "AI 推荐类目"
+
+    @staticmethod
+    def _dialog_looks_blocking(dialog: dict[str, Any]) -> bool:
+        text = dialog.get("text") or ""
+        if any(
+            keyword in text
+            for keyword in ("生成中", "正在生成", "加载中", "请稍候", "正在提交", "提交中")
+        ):
+            return False
+        return True
+
+    async def _wait_for_create_step2(
+        self, page: Page, timeout_ms: int = 90_000
+    ) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout_ms / 1000
+        errors: list[str] = []
+        toasts: list[str] = []
+        dialogs: list[dict[str, Any]] = []
+        last_url = page.url
+        while time.monotonic() < deadline:
+            await asyncio.sleep(0.6)
+            short_input = page.locator('input[placeholder*="建议填写简明准确的标题"]')
+            try:
+                if await short_input.count() and await short_input.first.is_visible():
+                    return {
+                        "ready": True,
+                        "errors": errors,
+                        "toasts": toasts,
+                        "dialogs": dialogs,
+                        "url": page.url,
+                    }
+            except PlaywrightError:
+                pass
+            snapshot = await self._read_create_page_snapshot(page)
+            last_url = snapshot.get("url") or page.url
+            for text in snapshot.get("errors") or []:
+                if text not in errors:
+                    errors.append(text)
+            for text in snapshot.get("toasts") or []:
+                if text not in toasts:
+                    toasts.append(text)
+            for dialog in snapshot.get("dialogs") or []:
+                if self._dialog_looks_blocking(dialog) and dialog not in dialogs:
+                    dialogs.append(dialog)
+            bad_toasts = [
+                toast for toast in toasts if PLATFORM_ERROR_PATTERN.search(toast)
+            ]
+            if errors or bad_toasts:
+                return {
+                    "ready": False,
+                    "errors": errors + bad_toasts,
+                    "toasts": toasts,
+                    "dialogs": dialogs,
+                    "url": last_url,
+                }
+            if dialogs:
+                return {
+                    "ready": False,
+                    "errors": [f"出现弹窗：{dialog['text']}" for dialog in dialogs],
+                    "toasts": toasts,
+                    "dialogs": dialogs,
+                    "url": last_url,
+                }
+        return {
+            "ready": False,
+            "errors": errors,
+            "toasts": toasts,
+            "dialogs": dialogs,
+            "url": last_url,
+        }
+
+    async def _wait_for_create_feedback(
+        self, page: Page, timeout_ms: int = 45_000
+    ) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout_ms / 1000
+        dialogs: list[str] = []
+        toasts: list[str] = []
+        errors: list[str] = []
+        confirm_clicks = 0
+        last_url = page.url
+        start_url = page.url
+        while time.monotonic() < deadline:
+            await asyncio.sleep(0.4)
+            snapshot = await self._read_create_page_snapshot(page)
+            last_url = snapshot.get("url") or page.url
+            for text in snapshot.get("errors") or []:
+                if text not in errors:
+                    errors.append(text)
+            for text in snapshot.get("toasts") or []:
+                if text not in toasts:
+                    toasts.append(text)
+            body_text = snapshot.get("body_text") or ""
+            success_signal = any(
+                re.search(r"成功|已提交|已发布|已保存", text) for text in toasts
+            ) or bool(
+                re.search(
+                    r"发布成功|商品发布成功|提交成功|创建成功|已提交审核|发布完成",
+                    body_text,
+                )
+            )
+            failed_toasts = [
+                text for text in toasts if PLATFORM_ERROR_PATTERN.search(text)
+            ]
+            if errors:
+                return {
+                    "outcome": "validation_error",
+                    "dialogs": dialogs,
+                    "toasts": toasts,
+                    "errors": errors,
+                    "url": last_url,
+                }
+            if failed_toasts:
+                return {
+                    "outcome": "error_toast",
+                    "dialogs": dialogs,
+                    "toasts": toasts,
+                    "errors": failed_toasts,
+                    "url": last_url,
+                }
+            visible_dialogs = snapshot.get("dialogs") or []
+            if visible_dialogs:
+                for dialog in visible_dialogs:
+                    text = dialog.get("text") or ""
+                    if text and text not in dialogs:
+                        dialogs.append(text)
+                if success_signal or any(
+                    re.search(
+                        r"发布成功|提交成功|创建成功|已提交审核",
+                        dialog.get("text") or "",
+                    )
+                    for dialog in visible_dialogs
+                ):
+                    return {
+                        "outcome": "success",
+                        "dialogs": dialogs,
+                        "toasts": toasts,
+                        "errors": errors,
+                        "url": last_url,
+                    }
+                confirm_options = [
+                    button
+                    for dialog in visible_dialogs
+                    for button in dialog.get("buttons") or []
+                ]
+                if any(button in UPDATE_CONFIRM_NAMES for button in confirm_options):
+                    if confirm_clicks >= 3:
+                        return {
+                            "outcome": "dialog_unhandled",
+                            "dialogs": dialogs,
+                            "toasts": toasts,
+                            "errors": errors,
+                            "url": last_url,
+                            "unhandled_dialog": "；".join(dialogs),
+                        }
+                    try:
+                        await self._confirm_dialog(page, UPDATE_CONFIRM_NAMES)
+                    except ActionError:
+                        return {
+                            "outcome": "dialog_unhandled",
+                            "dialogs": dialogs,
+                            "toasts": toasts,
+                            "errors": errors,
+                            "url": last_url,
+                            "unhandled_dialog": "；".join(dialogs),
+                        }
+                    confirm_clicks += 1
+                    await asyncio.sleep(0.3)
+                    continue
+                if any(
+                    self._dialog_looks_blocking(dialog)
+                    for dialog in visible_dialogs
+                ):
+                    return {
+                        "outcome": "dialog_unhandled",
+                        "dialogs": dialogs,
+                        "toasts": toasts,
+                        "errors": errors,
+                        "url": last_url,
+                        "unhandled_dialog": "；".join(dialogs),
+                    }
+            if success_signal:
+                return {
+                    "outcome": "success",
+                    "dialogs": dialogs,
+                    "toasts": toasts,
+                    "errors": errors,
+                    "url": last_url,
+                }
+            if "/ffa/g/" not in last_url or (
+                last_url != start_url
+                and ("product_id=" in last_url or "/list" in last_url)
+            ):
+                return {
+                    "outcome": "navigated",
+                    "dialogs": dialogs,
+                    "toasts": toasts,
+                    "errors": errors,
+                    "url": last_url,
+                }
+        return {
+            "outcome": "timeout",
+            "dialogs": dialogs,
+            "toasts": toasts,
+            "errors": errors,
+            "url": last_url,
+        }
+
+    @staticmethod
+    def _extract_product_id(url: str) -> str | None:
+        match = re.search(r"(?:product_id|productId|id)=(\d{6,})", url or "")
+        return match.group(1) if match else None
+
+    async def _find_product_id_by_title(self, page: Page, title: str) -> str | None:
+        query = re.sub(r"\s+", "", title)[:10]
+        if not query:
+            return None
+        rows = await self._open_and_search(query, self.settings.all_list_url)
+        for index in range(min(len(rows), 5)):
+            info = await self._read_listing_row(rows[index])
+            if info["platform_item_id"]:
+                return info["platform_item_id"]
+        return None
 
     async def listing_update(self, payload: dict[str, Any]) -> dict[str, Any]:
-        self._required_string(payload, "platform_item_id")
-        self._validate_draft(payload)
-        raise ActionError(
-            "商品编辑功能尚未完成自动化表单校准，暂不支持通过工具修改商品"
+        self._require_confirm(payload)
+        try:
+            data = ListingUpdateData.model_validate(payload)
+        except ValidationError as exc:
+            raise ActionError(f"商品编辑参数无效：{exc}") from exc
+
+        platform_item_id = data.platform_item_id.strip()
+        if not platform_item_id.isdigit():
+            raise ActionError("platform_item_id 必须是纯数字的平台商品 ID")
+        if data.skus is not None and (
+            data.price is not None or data.stock is not None
+        ):
+            raise ActionError(
+                "price/stock 与 skus 不能同时提供：单规格商品用 price/stock，多规格商品用 skus"
+            )
+
+        changes: dict[str, Any] = {}
+        if data.title is not None:
+            title = data.title.strip()
+            if not title:
+                raise ActionError("title 不能为空")
+            weight = self._char_weight(title)
+            if not 15 <= weight <= 60:
+                raise ActionError(
+                    f"商品标题需为 15-60 个字符（8-30 个汉字），当前为 {weight} 个字符"
+                )
+            changes["title"] = title
+        if data.short_title is not None:
+            short_title = data.short_title.strip()
+            weight = self._char_weight(short_title)
+            if weight > 24:
+                raise ActionError(
+                    f"导购短标题最多 24 个字符（12 个汉字），当前为 {weight} 个字符"
+                )
+            changes["short_title"] = short_title
+        if data.delivery_mode is not None:
+            delivery_mode = data.delivery_mode.strip()
+            if delivery_mode not in DELIVERY_MODE_OPTIONS:
+                raise ActionError(
+                    f"delivery_mode 仅支持：{'、'.join(DELIVERY_MODE_OPTIONS)}"
+                )
+            changes["delivery_mode"] = delivery_mode
+        if data.delivery_time is not None:
+            delivery_time = data.delivery_time.strip()
+            if delivery_time not in DELIVERY_TIME_OPTIONS:
+                raise ActionError(
+                    f"delivery_time 仅支持：{'、'.join(DELIVERY_TIME_OPTIONS)}"
+                )
+            changes["delivery_time"] = delivery_time
+        if data.price is not None:
+            changes["price"] = data.price
+        if data.stock is not None:
+            changes["stock"] = data.stock
+
+        sku_changes: list[dict[str, Any]] = []
+        if data.skus is not None:
+            if not data.skus:
+                raise ActionError("skus 不能为空数组")
+            for item in data.skus:
+                if item.price is None and item.stock is None:
+                    raise ActionError("skus 中每一项至少提供 price 或 stock 之一")
+                sku_changes.append(
+                    {
+                        "sku_id": item.sku_id.strip() if item.sku_id else None,
+                        "merchant_code": item.merchant_code.strip()
+                        if item.merchant_code
+                        else None,
+                        "price": item.price,
+                        "stock": item.stock,
+                    }
+                )
+
+        if not changes and not sku_changes:
+            raise ActionError("未提供任何要修改的字段")
+
+        edit_url = (
+            f"{self.settings.create_url}?product_id={platform_item_id}&entrance=edit"
         )
+        page = await self.session.open(edit_url)
+        await self.session.ensure_authenticated()
+        await self._wait_for_edit_page(page)
+        await self._scroll_page_through(page)
+        await self._wait_for_edit_rows(page)
+        before = await self._read_edit_form(page)
+
+        if "title" in changes:
+            title_input = await self._visible_single(
+                page.locator('input[placeholder*="15-60个字符"]'), "商品标题输入框"
+            )
+            await title_input.scroll_into_view_if_needed()
+            await title_input.fill(changes["title"])
+            await title_input.blur()
+            if (await title_input.input_value()).strip() != changes["title"]:
+                raise ActionError("商品标题写入后回读不一致，未继续保存")
+        if "short_title" in changes:
+            short_input = await self._visible_single(
+                page.locator('input[placeholder*="建议填写简明准确的标题"]'),
+                "导购短标题输入框",
+            )
+            await short_input.scroll_into_view_if_needed()
+            await short_input.fill(changes["short_title"])
+            await short_input.blur()
+            if (await short_input.input_value()).strip() != changes["short_title"]:
+                raise ActionError("导购短标题写入后回读不一致，未继续保存")
+        if "delivery_mode" in changes:
+            await self._select_radio_option(page, changes["delivery_mode"], "发货模式")
+            await page.wait_for_timeout(300)
+        if "delivery_time" in changes:
+            await self._select_radio_option(
+                page, changes["delivery_time"], "现货发货时间"
+            )
+
+        rows = page.locator("tr.ecom-g-table-row")
+        targets = self._resolve_sku_targets(before["skus"], changes, sku_changes)
+        for row_index, target in targets:
+            row = rows.nth(row_index)
+            sku_before = before["skus"][row_index]
+            if target["price"] is not None:
+                await self._fill_sku_price(row, target["price"])
+            if target["stock"] is not None:
+                await self._fill_sku_stock(
+                    page, row, row_index, target["stock"], sku_before
+                )
+
+        expected: dict[str, Any] = {
+            key: changes[key]
+            for key in ("title", "short_title", "delivery_mode", "delivery_time")
+            if key in changes
+        }
+        if targets:
+            expected["skus"] = [
+                {
+                    "sku_id": before["skus"][row_index]["sku_id"],
+                    "merchant_code": before["skus"][row_index]["merchant_code"],
+                    "price": target["price"],
+                    "stock": target["stock"],
+                }
+                for row_index, target in targets
+            ]
+
+        publish = await self._visible_single(
+            page.locator("button").filter(has_text=re.compile(r"^\s*发布商品\s*$")),
+            "发布商品按钮",
+        )
+        await publish.scroll_into_view_if_needed()
+        await publish.click()
+        feedback = await self._wait_for_update_feedback(page)
+
+        await asyncio.sleep(1.0)
+        after: dict[str, Any] | None = None
+        readback_error: str | None = None
+        try:
+            page = await self.session.open(edit_url)
+            await self.session.ensure_authenticated()
+            await self._wait_for_edit_page(page)
+            await self._scroll_page_through(page)
+            await self._wait_for_edit_rows(page)
+            after = await self._read_edit_form(page)
+        except (ActionError, PlaywrightError) as exc:
+            readback_error = str(exc)
+
+        mismatches = self._compare_update_result(expected, after)
+        verified = after is not None and not mismatches
+        if verified:
+            status = "completed"
+            message = "商品修改已保存，并重新打开编辑页回读确认"
+        elif feedback["outcome"] in {
+            "validation_error",
+            "error_toast",
+            "dialog_unhandled",
+        }:
+            status = "failed"
+            details = list(feedback.get("errors") or [])
+            if (
+                feedback["outcome"] == "dialog_unhandled"
+                and feedback.get("unhandled_dialog")
+            ):
+                details.append(
+                    f"出现无法自动确认的弹窗：{feedback['unhandled_dialog']}"
+                )
+            message = (
+                "修改未通过平台校验：" + "；".join(details)
+                if details
+                else "修改未保存成功"
+            )
+        else:
+            status = "unverified"
+            parts: list[str] = []
+            if readback_error:
+                parts.append(f"回读编辑页失败：{readback_error}")
+            if mismatches:
+                parts.append("回读结果与期望不一致：" + "；".join(mismatches))
+            if feedback["outcome"] == "timeout" and not parts:
+                parts.append("等待保存结果超时")
+            if not parts:
+                parts.append("未观察到明确的保存成功信号")
+            message = (
+                "已点击发布商品，但未确认修改生效："
+                + "；".join(parts)
+                + "；请先人工核对，勿直接重试"
+            )
+        return {
+            "platform_item_id": platform_item_id,
+            "status": status,
+            "verified": verified,
+            "changes": {
+                **changes,
+                **({"skus": sku_changes} if sku_changes else {}),
+            },
+            "before": before,
+            "expected": expected,
+            "after": after,
+            "mismatches": mismatches,
+            "save_feedback": feedback,
+            "readback_error": readback_error,
+            "url": page.url,
+            "message": message,
+        }
+
+    @staticmethod
+    def _char_weight(text: str) -> int:
+        return sum(1 if ord(char) < 128 else 2 for char in text)
+
+    @staticmethod
+    def _format_number(value: float) -> str:
+        number = float(value)
+        if number.is_integer():
+            return str(int(number))
+        return f"{number:.2f}".rstrip("0").rstrip(".")
+
+    async def _scroll_page_through(self, page: Page) -> None:
+        await page.evaluate(
+            """async () => {
+                const step = Math.max(window.innerHeight * 0.8, 400);
+                const height = Math.max(
+                    document.body.scrollHeight,
+                    document.documentElement.scrollHeight
+                );
+                for (let y = 0; y <= height; y += step) {
+                    window.scrollTo(0, y);
+                    await new Promise(resolve => setTimeout(resolve, 120));
+                }
+                window.scrollTo(0, 0);
+                await new Promise(resolve => setTimeout(resolve, 300));
+            }"""
+        )
+
+    async def _wait_for_edit_page(self, page: Page) -> None:
+        try:
+            await page.wait_for_function(
+                """() => {
+                    const input = document.querySelector(
+                        'input[placeholder*="15-60个字符"]'
+                    );
+                    return !!input && (input.value || '').trim().length > 0;
+                }""",
+                timeout=15_000,
+            )
+        except PlaywrightTimeoutError:
+            raise ActionError("商品编辑页加载超时，未读取到商品标题") from None
+
+    async def _wait_for_edit_rows(self, page: Page) -> None:
+        try:
+            await page.wait_for_function(
+                "() => document.querySelectorAll('tr.ecom-g-table-row').length > 0",
+                timeout=10_000,
+            )
+        except PlaywrightTimeoutError:
+            raise ActionError(
+                "商品编辑页未加载出规格价格库存行，无法修改规格价格与库存"
+            ) from None
+
+    async def _read_edit_form(self, page: Page) -> dict[str, Any]:
+        raw = await page.evaluate(
+            """() => {
+                const compact = el => (el.innerText || '').replace(/\\s+/g, ' ').trim();
+                const titleInput = document.querySelector(
+                    'input[placeholder*="15-60个字符"]'
+                );
+                const shortInput = document.querySelector(
+                    'input[placeholder*="建议填写简明准确的标题"]'
+                );
+                const checkedRadios = Array.from(
+                    document.querySelectorAll('label.ecom-g-radio-wrapper')
+                )
+                    .filter(el => /checked/.test(String(el.className || '')))
+                    .map(el => compact(el));
+                const rows = Array.from(
+                    document.querySelectorAll('tr.ecom-g-table-row')
+                ).map(row => {
+                    const priceInput = row.querySelector(
+                        'td.attr-column-field_price input'
+                    );
+                    const stockCell = row.querySelector(
+                        'td.attr-column-field_stock_info'
+                    );
+                    const salableCell = row.querySelector(
+                        'td.attr-column-field_salable_stock_info'
+                    );
+                    const skuIdCell = row.querySelector(
+                        'td.attr-column-field_sku_id'
+                    );
+                    const codeInput = row.querySelector(
+                        'td.attr-column-field_code input'
+                    );
+                    const stockText = stockCell ? compact(stockCell) : '';
+                    const salableText = salableCell ? compact(salableCell) : '';
+                    const stockMatch = stockText.match(/^\\d+/);
+                    const salableMatch = salableText.match(/^\\d+/);
+                    return {
+                        sku_id: skuIdCell ? compact(skuIdCell) : '',
+                        merchant_code: codeInput
+                            ? String(codeInput.value || '').trim()
+                            : '',
+                        price: priceInput ? String(priceInput.value || '').trim() : '',
+                        stock: stockMatch ? Number(stockMatch[0]) : null,
+                        salable_stock: salableMatch ? Number(salableMatch[0]) : null,
+                    };
+                });
+                return {
+                    title: titleInput ? String(titleInput.value || '').trim() : '',
+                    short_title: shortInput
+                        ? String(shortInput.value || '').trim()
+                        : '',
+                    checked_radios: checkedRadios,
+                    rows,
+                };
+            }"""
+        )
+        delivery_mode = next(
+            (text for text in raw["checked_radios"] if text in DELIVERY_MODE_OPTIONS),
+            None,
+        )
+        delivery_time = next(
+            (text for text in raw["checked_radios"] if text in DELIVERY_TIME_OPTIONS),
+            None,
+        )
+        skus: list[dict[str, Any]] = []
+        for row in raw["rows"]:
+            price_raw = row["price"]
+            try:
+                price_value: float | str | None = float(price_raw)
+            except ValueError:
+                price_value = price_raw or None
+            skus.append(
+                {
+                    "sku_id": row["sku_id"] or None,
+                    "merchant_code": row["merchant_code"] or None,
+                    "price": price_value,
+                    "stock": row["stock"],
+                    "salable_stock": row["salable_stock"],
+                }
+            )
+        return {
+            "title": raw["title"],
+            "short_title": raw["short_title"],
+            "delivery_mode": delivery_mode,
+            "delivery_time": delivery_time,
+            "skus": skus,
+        }
+
+    async def _select_radio_option(
+        self, page: Page, text: str, description: str
+    ) -> None:
+        option = await self._visible_single(
+            page.locator("label.ecom-g-radio-wrapper").filter(
+                has_text=re.compile(rf"^\s*{re.escape(text)}\s*$")
+            ),
+            f"{description}选项“{text}”",
+        )
+        class_name = await option.get_attribute("class") or ""
+        if "ecom-g-radio-wrapper-checked" in class_name:
+            return
+        if "ecom-g-radio-wrapper-disabled" in class_name:
+            raise ActionError(f"{description}“{text}”在当前商品为置灰不可选状态")
+        await option.scroll_into_view_if_needed()
+        await option.click()
+        try:
+            await page.wait_for_function(
+                """text => Array.from(
+                    document.querySelectorAll('label.ecom-g-radio-wrapper')
+                ).some(el => /checked/.test(String(el.className || ''))
+                    && (el.innerText || '').replace(/\\s+/g, ' ').trim() === text)""",
+                arg=text,
+                timeout=3_000,
+            )
+        except PlaywrightTimeoutError:
+            raise ActionError(f"{description}“{text}”点击后未进入选中状态") from None
+
+    def _resolve_sku_targets(
+        self,
+        before_skus: list[dict[str, Any]],
+        changes: dict[str, Any],
+        sku_changes: list[dict[str, Any]],
+    ) -> list[tuple[int, dict[str, Any]]]:
+        targets: list[tuple[int, dict[str, Any]]] = []
+        if sku_changes:
+            used: set[int] = set()
+            for change in sku_changes:
+                sku_id = change["sku_id"]
+                merchant_code = change["merchant_code"]
+                if not sku_id and not merchant_code:
+                    if len(before_skus) != 1:
+                        raise ActionError(
+                            "商品有多个规格，skus 中每一项必须提供 sku_id 或 merchant_code"
+                        )
+                    matches = [0]
+                else:
+                    matches = [
+                        index
+                        for index, sku in enumerate(before_skus)
+                        if (sku_id and sku["sku_id"] == sku_id)
+                        or (
+                            merchant_code
+                            and sku["merchant_code"] == merchant_code
+                        )
+                    ]
+                if not matches:
+                    available = "；".join(
+                        f"sku_id={sku['sku_id']}，商家编码={sku['merchant_code'] or '空'}"
+                        for sku in before_skus
+                    )
+                    raise ActionError(
+                        f"未找到匹配规格（sku_id={sku_id}，商家编码={merchant_code}）；"
+                        f"页面现有规格：{available}"
+                    )
+                if len(matches) > 1:
+                    raise ActionError(
+                        f"规格标识匹配到 {len(matches)} 个规格，请提供唯一的 sku_id"
+                    )
+                index = matches[0]
+                if index in used:
+                    raise ActionError("skus 中包含重复的规格，未执行修改")
+                used.add(index)
+                targets.append(
+                    (index, {"price": change["price"], "stock": change["stock"]})
+                )
+            return targets
+
+        if "price" in changes or "stock" in changes:
+            if len(before_skus) != 1:
+                raise ActionError(
+                    f"商品有 {len(before_skus)} 个规格，请使用 skus 按 sku_id 或 merchant_code 指定规格"
+                )
+            targets.append(
+                (0, {"price": changes.get("price"), "stock": changes.get("stock")})
+            )
+        return targets
+
+    async def _fill_sku_price(self, row: Locator, price: float) -> None:
+        price_input = await self._visible_single(
+            row.locator("td.attr-column-field_price input"), "规格价格输入框"
+        )
+        await price_input.scroll_into_view_if_needed()
+        expected_value = self._format_number(price)
+        await price_input.fill(expected_value)
+        await price_input.blur()
+        actual_raw = (await price_input.input_value()).strip()
+        try:
+            actual = float(actual_raw)
+        except ValueError:
+            actual = None
+        if actual is None or abs(actual - price) > 1e-6:
+            raise ActionError(
+                f"规格价格填写后回读为“{actual_raw}”，与期望价格 {expected_value} 不一致"
+            )
+
+    async def _fill_sku_stock(
+        self,
+        page: Page,
+        row: Locator,
+        row_index: int,
+        target_stock: int,
+        sku_before: dict[str, Any],
+    ) -> None:
+        current_stock = sku_before["stock"]
+        if not isinstance(current_stock, int):
+            raise ActionError("无法读取当前规格现货库存，未执行库存修改")
+        delta = target_stock - current_stock
+        if delta == 0:
+            return
+        salable_before = sku_before.get("salable_stock")
+        if not isinstance(salable_before, int):
+            raise ActionError("无法读取当前可售库存，未执行库存修改")
+        stock_cell = row.locator("td.attr-column-field_stock_info")
+        direction = "增" if delta > 0 else "减"
+        option = await self._visible_single(
+            stock_cell.locator("label.ecom-g-radio-button-wrapper").filter(
+                has_text=re.compile(rf"^\s*{direction}\s*$")
+            ),
+            f"库存{direction}按钮",
+        )
+        class_name = await option.get_attribute("class") or ""
+        if "ecom-g-radio-button-wrapper-checked" not in class_name:
+            await option.scroll_into_view_if_needed()
+            await option.click()
+        stock_input = await self._visible_single(
+            stock_cell.locator('input[type="number"]'), "库存数量输入框"
+        )
+        await stock_input.scroll_into_view_if_needed()
+        await stock_input.fill(str(abs(delta)))
+        await stock_input.blur()
+        expected_salable = salable_before + delta
+        try:
+            await page.wait_for_function(
+                """({ rowIndex, expected }) => {
+                    const rows = document.querySelectorAll('tr.ecom-g-table-row');
+                    const cell = rows[rowIndex] && rows[rowIndex].querySelector(
+                        'td.attr-column-field_salable_stock_info'
+                    );
+                    if (!cell) return false;
+                    const text = (cell.innerText || '').replace(/\\s+/g, ' ').trim();
+                    const match = text.match(/^(\\d+)/);
+                    return !!match && Number(match[1]) === expected;
+                }""",
+                arg={"rowIndex": row_index, "expected": expected_salable},
+                timeout=3_000,
+            )
+        except PlaywrightTimeoutError:
+            cell_text = (await stock_cell.inner_text()).strip()
+            raise ActionError(
+                f"填写库存{direction} {abs(delta)} 后，可售库存未变为预期的 "
+                f"{expected_salable}（库存单元格：{cell_text}）"
+            ) from None
+
+    async def _wait_for_update_feedback(
+        self, page: Page, timeout_ms: int = 30_000
+    ) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout_ms / 1000
+        dialogs: list[str] = []
+        toasts: list[str] = []
+        errors: list[str] = []
+        confirm_clicks = 0
+        last_url = page.url
+        while time.monotonic() < deadline:
+            await asyncio.sleep(0.3)
+            try:
+                state = await page.evaluate(
+                    """() => {
+                        const compact = el => (el.innerText || '')
+                            .replace(/\\s+/g, ' ').trim();
+                        const visible = el => {
+                            const rect = el.getBoundingClientRect();
+                            const style = getComputedStyle(el);
+                            return rect.width > 0 && rect.height > 0
+                                && style.display !== 'none'
+                                && style.visibility !== 'hidden'
+                                && style.opacity !== '0';
+                        };
+                        const dialogs = Array.from(
+                            document.querySelectorAll('[role=dialog]')
+                        )
+                            .filter(visible)
+                            .map(el => ({
+                                text: compact(el).slice(0, 500),
+                                buttons: Array.from(
+                                    el.querySelectorAll('button, [role=button], a')
+                                )
+                                    .filter(visible)
+                                    .map(compact)
+                                    .filter(text => text.length > 0 && text.length <= 20),
+                            }));
+                        const toasts = Array.from(
+                            document.querySelectorAll(
+                                '.ecom-g-message, .ecom-g-message-notice-content, '
+                                + '.ecom-g-notification, [class*="toast"], '
+                                + '[class*="Toast"], [role=alert]'
+                            )
+                        )
+                            .filter(visible)
+                            .map(el => compact(el).slice(0, 200))
+                            .filter(text => text.length > 0);
+                        const errors = Array.from(
+                            document.querySelectorAll(
+                                '.ecom-g-form-item-explain-error, '
+                                + '[class*="explain-error"]'
+                            )
+                        )
+                            .filter(visible)
+                            .map(el => compact(el).slice(0, 200))
+                            .filter(text => text.length > 0);
+                        return {
+                            url: location.href,
+                            dialogs,
+                            toasts: Array.from(new Set(toasts)),
+                            errors: Array.from(new Set(errors)),
+                            body_text: ((document.body && document.body.innerText) || '')
+                                .replace(/\\s+/g, ' ')
+                                .slice(0, 3000),
+                        };
+                    }"""
+                )
+            except PlaywrightError:
+                await asyncio.sleep(0.5)
+                try:
+                    await page.wait_for_load_state("domcontentloaded", timeout=5_000)
+                except PlaywrightError:
+                    pass
+                continue
+
+            last_url = state["url"]
+            for text in state["errors"]:
+                if text not in errors:
+                    errors.append(text)
+            for text in state["toasts"]:
+                if text not in toasts:
+                    toasts.append(text)
+
+            if state["dialogs"]:
+                for dialog in state["dialogs"]:
+                    text = dialog["text"]
+                    if text and text not in dialogs:
+                        dialogs.append(text)
+                confirm_options = [
+                    button
+                    for dialog in state["dialogs"]
+                    for button in dialog["buttons"]
+                ]
+                if any(button in UPDATE_CONFIRM_NAMES for button in confirm_options):
+                    if confirm_clicks >= 3:
+                        return {
+                            "outcome": "dialog_unhandled",
+                            "dialogs": dialogs,
+                            "toasts": toasts,
+                            "errors": errors,
+                            "url": last_url,
+                            "unhandled_dialog": "；".join(dialogs),
+                        }
+                    try:
+                        await self._confirm_dialog(page, UPDATE_CONFIRM_NAMES)
+                    except ActionError:
+                        return {
+                            "outcome": "dialog_unhandled",
+                            "dialogs": dialogs,
+                            "toasts": toasts,
+                            "errors": errors,
+                            "url": last_url,
+                            "unhandled_dialog": "；".join(dialogs),
+                        }
+                    confirm_clicks += 1
+                    await asyncio.sleep(0.3)
+                    continue
+                return {
+                    "outcome": "dialog_unhandled",
+                    "dialogs": dialogs,
+                    "toasts": toasts,
+                    "errors": errors,
+                    "url": last_url,
+                    "unhandled_dialog": "；".join(dialogs),
+                }
+
+            if errors:
+                return {
+                    "outcome": "validation_error",
+                    "dialogs": dialogs,
+                    "toasts": toasts,
+                    "errors": errors,
+                    "url": last_url,
+                }
+            if any(
+                re.search(r"成功|已提交|已发布|已保存|修改完成", text)
+                for text in toasts
+            ) or re.search(
+                r"发布成功|修改成功|提交成功|保存成功|线上商品数据已更新",
+                state.get("body_text", ""),
+            ):
+                return {
+                    "outcome": "success",
+                    "dialogs": dialogs,
+                    "toasts": toasts,
+                    "errors": errors,
+                    "url": last_url,
+                }
+            failed_toasts = [
+                text
+                for text in toasts
+                if re.search(
+                    r"失败|错误|不能|不可|超出|至少|最多|请填写|请输入|格式|异常",
+                    text,
+                )
+            ]
+            if failed_toasts:
+                return {
+                    "outcome": "error_toast",
+                    "dialogs": dialogs,
+                    "toasts": toasts,
+                    "errors": failed_toasts,
+                    "url": last_url,
+                }
+            if "/ffa/g/create" not in state["url"]:
+                return {
+                    "outcome": "navigated",
+                    "dialogs": dialogs,
+                    "toasts": toasts,
+                    "errors": errors,
+                    "url": last_url,
+                }
+
+        return {
+            "outcome": "timeout",
+            "dialogs": dialogs,
+            "toasts": toasts,
+            "errors": errors,
+            "url": last_url,
+        }
+
+    def _compare_update_result(
+        self, expected: dict[str, Any], after: dict[str, Any] | None
+    ) -> list[str]:
+        if after is None:
+            return ["未能重新读取编辑页"]
+        mismatches: list[str] = []
+        if "title" in expected and after.get("title") != expected["title"]:
+            mismatches.append(
+                f"商品标题期望“{expected['title']}”，实际“{after.get('title')}”"
+            )
+        if "short_title" in expected and (after.get("short_title") or "") != (
+            expected["short_title"] or ""
+        ):
+            mismatches.append(
+                f"导购短标题期望“{expected['short_title']}”，"
+                f"实际“{after.get('short_title') or ''}”"
+            )
+        if "delivery_mode" in expected and after.get("delivery_mode") != expected[
+            "delivery_mode"
+        ]:
+            mismatches.append(
+                f"发货模式期望“{expected['delivery_mode']}”，"
+                f"实际“{after.get('delivery_mode')}”"
+            )
+        if "delivery_time" in expected and after.get("delivery_time") != expected[
+            "delivery_time"
+        ]:
+            mismatches.append(
+                f"现货发货时间期望“{expected['delivery_time']}”，"
+                f"实际“{after.get('delivery_time')}”"
+            )
+        if "skus" in expected:
+            after_skus = after.get("skus") or []
+            for want in expected["skus"]:
+                got = None
+                if want.get("sku_id"):
+                    got = next(
+                        (sku for sku in after_skus if sku.get("sku_id") == want["sku_id"]),
+                        None,
+                    )
+                if got is None and want.get("merchant_code"):
+                    got = next(
+                        (
+                            sku
+                            for sku in after_skus
+                            if sku.get("merchant_code") == want["merchant_code"]
+                        ),
+                        None,
+                    )
+                if got is None and len(after_skus) == 1:
+                    got = after_skus[0]
+                label = want.get("sku_id") or want.get("merchant_code") or "规格"
+                if got is None:
+                    mismatches.append(f"回读编辑页未找到规格 {label}")
+                    continue
+                if want.get("price") is not None:
+                    try:
+                        price_ok = (
+                            abs(float(got.get("price")) - float(want["price"])) <= 1e-6
+                        )
+                    except (TypeError, ValueError):
+                        price_ok = False
+                    if not price_ok:
+                        mismatches.append(
+                            f"规格 {label} 价格期望 {want['price']}，"
+                            f"实际 {got.get('price')}"
+                        )
+                if want.get("stock") is not None and got.get("stock") != want["stock"]:
+                    mismatches.append(
+                        f"规格 {label} 库存期望 {want['stock']}，"
+                        f"实际 {got.get('stock')}"
+                    )
+        return mismatches
 
     async def listing_publish(self, payload: dict[str, Any]) -> dict[str, Any]:
         self._require_confirm(payload)
@@ -527,6 +2508,8 @@ class BrowserActions:
             action_names=("下架",),
             success_markers=("已下架",),
             confirm_names=("仍要下架", "立即下架", "确认下架", "确定", "确认"),
+            list_url=self.settings.selling_list_url,
+            expect_removed=True,
         )
 
     async def listing_on_shelf(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -536,7 +2519,946 @@ class BrowserActions:
             action_names=("上架",),
             success_markers=("售卖中", "出售中", "在售"),
             confirm_names=("立即上架", "确认上架", "确定", "确认"),
+            list_url=self.settings.off_shelf_list_url,
+            expect_removed=True,
         )
+
+    async def order_pending_ship(self, payload: dict[str, Any]) -> dict[str, Any]:
+        max_pages = payload.get("max_pages", 50)
+        if (
+            isinstance(max_pages, bool)
+            or not isinstance(max_pages, int)
+            or max_pages < 1
+        ):
+            raise ActionError("max_pages 必须是正整数")
+        max_pages = min(max_pages, 200)
+
+        page = await self._open_orders_page()
+        tab_total = await self._select_order_tab(page, ORDER_TAB_PENDING_SHIP)
+        orders: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        pages_read = 0
+        complete = False
+        for page_index in range(1, max_pages + 1):
+            pages_read = page_index
+            page_orders = await self._read_order_page(page)
+            for order in page_orders:
+                order_id = order.get("order_id")
+                if order_id and order_id in seen_ids:
+                    continue
+                if order_id:
+                    seen_ids.add(order_id)
+                orders.append(order)
+            if tab_total is not None and len(orders) >= tab_total:
+                complete = True
+                break
+            next_button = page.locator(
+                ".aurora-pagination-next, .aurora-pagination-item-next"
+            )
+            if await next_button.count() == 0:
+                complete = tab_total is None or len(orders) >= tab_total
+                break
+            button = next_button.first
+            class_name = await button.get_attribute("class") or ""
+            aria_disabled = await button.get_attribute("aria-disabled")
+            if "disabled" in class_name or aria_disabled == "true":
+                complete = tab_total is None or len(orders) >= tab_total
+                break
+            first_before = page_orders[0]["order_id"] if page_orders else None
+            await button.click()
+            await page.wait_for_timeout(500)
+            try:
+                await page.wait_for_function(
+                    """oldFirst => {
+                        const rows = document.querySelectorAll(
+                            'table tbody tr.aurora-table-row-level-0'
+                        );
+                        if (!rows.length) return false;
+                        const first = rows[0].getAttribute('data-row-key') || '';
+                        return !!first && first !== oldFirst;
+                    }""",
+                    arg=first_before,
+                    timeout=10_000,
+                )
+            except PlaywrightTimeoutError:
+                raise ActionError(
+                    f"待发货订单翻到第 {page_index + 1} 页超时"
+                ) from None
+            await self._wait_order_list_settled(page)
+
+        if not orders:
+            if tab_total in (None, 0):
+                message = "暂无待发货订单"
+            else:
+                message = (
+                    f"待发货标签显示 {tab_total} 条，但未读取到订单数据（页面可能未加载完成）"
+                )
+        else:
+            message = f"共 {len(orders)} 条待发货订单"
+            if tab_total is not None and len(orders) < tab_total:
+                message += (
+                    f"（待发货标签显示 {tab_total} 条，实际读取 {len(orders)} 条，可能还有更多）"
+                )
+            elif not complete:
+                message += "（达到页数上限，可能还有更多）"
+        return {
+            "url": page.url,
+            "tab": ORDER_TAB_PENDING_SHIP,
+            "total_from_tab": tab_total,
+            "count": len(orders),
+            "pages_read": pages_read,
+            "complete": complete,
+            "orders": orders,
+            "message": message,
+        }
+
+    async def order_ship(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._require_confirm(payload)
+        try:
+            data = OrderShipData.model_validate(payload)
+        except ValidationError as exc:
+            raise ActionError(f"订单发货参数无效：{exc}") from exc
+        order_id = data.order_id.strip()
+        if not order_id.isdigit():
+            raise ActionError("order_id 必须是纯数字的平台订单编号")
+        tracking_number = data.tracking_number.strip()
+        if not re.fullmatch(r"[0-9A-Za-z-]{5,40}", tracking_number):
+            raise ActionError(
+                "tracking_number 必须是 5-40 位数字、字母或连字符组成的物流单号"
+            )
+        logistics_company = data.logistics_company.strip()
+        if not logistics_company:
+            raise ActionError("logistics_company 不能为空")
+
+        page = await self._open_orders_page()
+        await self._select_order_tab(page, ORDER_TAB_PENDING_SHIP)
+        start, end = await self._locate_order_block(page, order_id)
+        rows = page.locator("table tbody tr.aurora-table-row")
+        ship_buttons = []
+        for index in range(start + 1, end):
+            row = rows.nth(index)
+            candidates = row.locator("button").filter(
+                has_text=re.compile(r"^\s*发货\s*$")
+            )
+            for i in range(await candidates.count()):
+                candidate = candidates.nth(i)
+                if await candidate.is_visible():
+                    ship_buttons.append(candidate)
+        if not ship_buttons:
+            raise ActionError(
+                f"订单 {order_id} 在待发货列表中未找到可用的“发货”按钮"
+            )
+        if len(ship_buttons) != 1:
+            raise ActionError(
+                f"订单 {order_id} 找到 {len(ship_buttons)} 个“发货”按钮，无法确定发货对象，未执行操作"
+            )
+        await ship_buttons[0].scroll_into_view_if_needed()
+        await ship_buttons[0].click()
+
+        try:
+            await page.wait_for_function(
+                """() => {
+                    const dialog = document.querySelector(
+                        '.aurora-drawer-section[role=dialog]'
+                    );
+                    if (!dialog) return false;
+                    if (!(dialog.innerText || '').includes('选择发货方式')) return false;
+                    return !dialog.querySelector('.aurora-spin-spinning');
+                }""",
+                timeout=15_000,
+            )
+        except PlaywrightTimeoutError:
+            raise ActionError("发货弹窗加载超时，未读取到发货方式表单") from None
+        await page.wait_for_timeout(300)
+        dialog = await self._visible_single(
+            page.locator(".aurora-drawer-section[role=dialog]"), "发货弹窗"
+        )
+        sender_address = await dialog.evaluate(
+            """el => {
+                const select = el.querySelector('#address_id')
+                    ? el.querySelector('#address_id').closest('.aurora-select')
+                    : null;
+                if (!select) return '';
+                const value = select.querySelector('.aurora-select-content-value');
+                return ((value && value.innerText) || '')
+                    .replace(/\\s+/g, ' ')
+                    .trim();
+            }"""
+        )
+        if not sender_address:
+            raise ActionError("发货弹窗未默认选出发货地址，未执行发货")
+
+        await self._select_dialog_radio(dialog, SHIP_METHOD_SELF)
+        tracking_locator = dialog.locator("#packages_0_logistics_code")
+        try:
+            await tracking_locator.wait_for(state="visible", timeout=5_000)
+        except PlaywrightTimeoutError:
+            raise ActionError(
+                "选择自行寄件发货后未出现物流单号输入框"
+            ) from None
+        tracking_input = await self._visible_single(
+            tracking_locator, "物流单号输入框"
+        )
+        await tracking_input.scroll_into_view_if_needed()
+        await tracking_input.fill(tracking_number)
+        await tracking_input.blur()
+        if (await tracking_input.input_value()).strip() != tracking_number:
+            raise ActionError("物流单号写入后回读不一致，未提交发货")
+        chosen_company = await self._select_logistics_company(
+            page, dialog, logistics_company
+        )
+
+        method_label = dialog.locator("label.aurora-radio-wrapper").filter(
+            has_text=re.compile(rf"^\s*{re.escape(SHIP_METHOD_SELF)}\s*$")
+        )
+        method_class = await method_label.first.get_attribute("class") or ""
+        if "aurora-radio-wrapper-checked" not in method_class:
+            raise ActionError("发货方式未处于“自行寄件发货”选中状态，未提交发货")
+        if (await tracking_input.input_value()).strip() != tracking_number:
+            raise ActionError("提交前回读物流单号不一致，未提交发货")
+
+        submit = await self._visible_single(
+            dialog.locator(".aurora-drawer-footer button.aurora-btn-primary"),
+            "发货提交按钮",
+        )
+        await submit.scroll_into_view_if_needed()
+        await submit.click()
+        feedback = await self._wait_for_ship_feedback(page)
+
+        await asyncio.sleep(1.0)
+        after: dict[str, Any] | None = None
+        readback_error: str | None = None
+        try:
+            page = await self.session.open(self.settings.order_list_url)
+            await self.session.ensure_authenticated()
+            await self._select_order_tab(page, ORDER_TAB_ALL)
+            after = await self._read_order_status_from_all(
+                page, order_id, tracking_number
+            )
+        except (ActionError, PlaywrightError) as exc:
+            readback_error = str(exc)
+
+        statuses = (after or {}).get("order_statuses") or []
+        shipped_status = any(
+            any(
+                word in status
+                for word in ("已发货", "待揽收", "已揽收", "运输中", "已签收")
+            )
+            and "待发货" not in status
+            for status in statuses
+        )
+        verified = bool(after) and (
+            shipped_status or bool((after or {}).get("tracking_number_visible"))
+        )
+        platform_errors: list[str] = []
+        if verified:
+            status = "completed"
+            message = (
+                f"订单 {order_id} 已发货（{chosen_company}，物流单号 {tracking_number}），"
+                "并已回读订单状态确认"
+            )
+        elif feedback["outcome"] in {
+            "validation_error",
+            "error_toast",
+            "dialog_error",
+            "dialog_unhandled",
+        }:
+            status = "failed"
+            platform_errors = list(feedback.get("errors") or [])
+            if (
+                feedback["outcome"] == "dialog_unhandled"
+                and feedback.get("unhandled_dialog")
+            ):
+                platform_errors.append(
+                    f"出现无法自动确认的弹窗：{feedback['unhandled_dialog']}"
+                )
+            message = (
+                "发货未通过平台校验，平台提示：" + "；".join(platform_errors)
+                if platform_errors
+                else "发货未成功，平台未返回具体原因"
+            )
+        else:
+            status = "unverified"
+            parts: list[str] = []
+            if readback_error:
+                parts.append(f"回读订单失败：{readback_error}")
+            if after is None:
+                parts.append("未能在全部订单中重新读取到该订单")
+            elif not verified:
+                parts.append(
+                    "回读订单状态为：" + ("；".join(statuses) or "未知")
+                )
+            if feedback["outcome"] == "timeout" and not parts:
+                parts.append("等待发货结果超时")
+            if not parts:
+                parts.append("未观察到明确的发货成功信号")
+            message = (
+                "已提交发货，但未确认发货生效："
+                + "；".join(parts)
+                + "；请先人工核对，勿直接重试"
+            )
+        return {
+            "order_id": order_id,
+            "status": status,
+            "verified": verified,
+            "errors": platform_errors,
+            "delivery_method": SHIP_METHOD_SELF,
+            "logistics_company": chosen_company,
+            "tracking_number": tracking_number,
+            "sender_address": sender_address,
+            "after": after,
+            "save_feedback": feedback,
+            "readback_error": readback_error,
+            "url": page.url,
+            "message": message,
+        }
+
+    async def _open_orders_page(self) -> Page:
+        page = await self.session.open(self.settings.order_list_url)
+        await self.session.ensure_authenticated()
+        try:
+            await page.wait_for_function(
+                """() => Array.from(document.querySelectorAll('.aurora-tabs-tab'))
+                    .some(el => (el.innerText || '').includes('待发货'))""",
+                timeout=15_000,
+            )
+        except PlaywrightTimeoutError:
+            raise ActionError("订单管理页加载超时，未找到待发货标签") from None
+        return page
+
+    async def _select_order_tab(self, page: Page, tab_name: str) -> int | None:
+        tab = await self._visible_single(
+            page.locator(".aurora-tabs-tab").filter(
+                has_text=re.compile(rf"^\s*{re.escape(tab_name)}(?:\s*\d+)?\s*$")
+            ),
+            f"订单标签“{tab_name}”",
+        )
+        class_name = await tab.get_attribute("class") or ""
+        if "aurora-tabs-tab-active" not in class_name:
+            await tab.click()
+            await page.wait_for_timeout(500)
+        try:
+            await page.wait_for_function(
+                """name => {
+                    const active = document.querySelector('.aurora-tabs-tab-active');
+                    return !!active && (active.innerText || '').includes(name);
+                }""",
+                arg=tab_name,
+                timeout=10_000,
+            )
+        except PlaywrightTimeoutError:
+            raise ActionError(f"切换到订单标签“{tab_name}”超时") from None
+        await self._wait_order_list_settled(page)
+        tab_text = (await tab.inner_text()).strip()
+        match = re.search(r"(\d+)\s*$", tab_text)
+        return int(match.group(1)) if match else None
+
+    async def _wait_order_list_settled(self, page: Page) -> None:
+        previous: list[str] | None = None
+        for _ in range(25):
+            state = await page.evaluate(
+                """() => {
+                    const headers = Array.from(
+                        document.querySelectorAll(
+                            'table tbody tr.aurora-table-row-level-0'
+                        )
+                    );
+                    const table = document.querySelector('table');
+                    return {
+                        ids: headers.map(el => el.getAttribute('data-row-key') || ''),
+                        loading: !!document.querySelector(
+                            '.aurora-spin-spinning, .aurora-table-loading, '
+                            + '[class*="table-loading"]'
+                        ),
+                        empty: !!table && (
+                            table.classList.contains('aurora-table-empty')
+                            || /暂无数据|暂无订单|没有找到|未找到/.test(
+                                table.innerText || ''
+                            )
+                        ),
+                    };
+                }"""
+            )
+            ids = state["ids"]
+            if not state["loading"] and (ids or state["empty"]):
+                if ids == previous:
+                    return
+                previous = ids
+            await page.wait_for_timeout(350)
+        raise ActionError("订单列表加载超时")
+
+    async def _read_order_page(self, page: Page) -> list[dict[str, Any]]:
+        raw = await page.evaluate(
+            """() => {
+                const compact = el => (el.innerText || '')
+                    .replace(/\\s+/g, ' ').trim();
+                const visible = el => {
+                    const rect = el.getBoundingClientRect();
+                    const style = getComputedStyle(el);
+                    return rect.width > 0 && rect.height > 0
+                        && style.display !== 'none'
+                        && style.visibility !== 'hidden'
+                        && style.opacity !== '0';
+                };
+                const table = document.querySelector('table');
+                const headerCells = table
+                    ? Array.from(table.querySelectorAll('thead th, thead td'))
+                    : [];
+                const headers = headerCells
+                    .filter(th => !/selection-column/.test(String(th.className || '')))
+                    .map(th => compact(th));
+                const columnIndex = (...keywords) => {
+                    for (let i = 0; i < headers.length; i += 1) {
+                        if (keywords.some(k => headers[i].includes(k))) return i;
+                    }
+                    return -1;
+                };
+                const idx = {
+                    product: columnIndex('商品信息', '商品'),
+                    priceQty: columnIndex('单价/数量', '单价'),
+                    afterSale: columnIndex('售后状态'),
+                    status: columnIndex('订单状态'),
+                    income: columnIndex('商家收入金额', '收入金额', '收入'),
+                    receiver: columnIndex('收货信息', '收货'),
+                    actions: columnIndex('操作'),
+                };
+                const defaults = {
+                    product: 0,
+                    priceQty: 1,
+                    afterSale: 2,
+                    status: 3,
+                    income: 4,
+                    receiver: 5,
+                    actions: 6,
+                };
+                for (const key of Object.keys(defaults)) {
+                    if (idx[key] < 0) idx[key] = defaults[key];
+                }
+                const orders = [];
+                let current = null;
+                const rows = Array.from(
+                    document.querySelectorAll('table tbody tr.aurora-table-row')
+                );
+                for (const row of rows) {
+                    const cls = String(row.className || '');
+                    if (/pair-header-row|row-level-0/.test(cls)) {
+                        const key = row.getAttribute('data-row-key') || '';
+                        const text = compact(row);
+                        const idMatch = text.match(/订单编号\\s*[:：]?\\s*(\\d+)/);
+                        const timeMatch = text.match(
+                            /下单时间\\s*[:：]?\\s*([0-9]{4}-[0-9]{2}-[0-9]{2}\\s+[0-9:]+)/
+                        );
+                        current = {
+                            order_id: idMatch ? idMatch[1] : (key || null),
+                            order_time: timeMatch ? timeMatch[1].trim() : null,
+                            header_text: text.slice(0, 500),
+                            products: [],
+                        };
+                        orders.push(current);
+                        continue;
+                    }
+                    if (!current) continue;
+                    const cells = Array.from(row.querySelectorAll('td')).filter(
+                        td => !/selection-column/.test(String(td.className || ''))
+                    );
+                    const cellText = key => {
+                        const cell = cells[idx[key]];
+                        return cell ? compact(cell) : '';
+                    };
+                    const productCell = cells[idx.product];
+                    const lines = productCell
+                        ? (productCell.innerText || '')
+                            .split('\\n')
+                            .map(item => item.trim())
+                            .filter(Boolean)
+                        : [];
+                    const titleEl = productCell
+                        ? productCell.querySelector('[class*="style_name"]')
+                        : null;
+                    const title = titleEl ? compact(titleEl) : (lines[0] || '');
+                    let spec = '';
+                    const titleIndex = lines.findIndex(line => line === title);
+                    const afterTitle = titleIndex >= 0 ? titleIndex + 1 : 1;
+                    if (afterTitle < lines.length) {
+                        const candidate = lines[afterTitle];
+                        if (
+                            !/^(商家编码|商品单ID)[:：]/.test(candidate)
+                            && !/^\\+\\d+$/.test(candidate)
+                        ) {
+                            spec = candidate;
+                        }
+                    }
+                    const productText = cellText('product');
+                    const merchantMatch = productText.match(
+                        /商家编码\\s*[:：]\\s*(\\S+)/
+                    );
+                    const itemIdMatch = productText.match(
+                        /商品单ID\\s*[:：]\\s*(\\d+)/
+                    );
+                    const priceQty = cellText('priceQty');
+                    const priceMatch = priceQty.match(/¥\\s*([0-9.,]+)/);
+                    const qtyMatch = priceQty.match(/[xX×]\\s*(\\d+)/);
+                    const statusCell = cells[idx.status];
+                    const statusPrimary = statusCell
+                        ? statusCell.querySelector('[class*="primary"]')
+                        : null;
+                    const statusFull = cellText('status');
+                    const orderStatus = statusPrimary
+                        ? compact(statusPrimary)
+                        : (statusFull.split(' ')[0] || '');
+                    const deadlineText = statusPrimary
+                        ? statusFull.replace(compact(statusPrimary), '').trim()
+                        : statusFull;
+                    const propIndexes = lines
+                        .map((line, i) =>
+                            /^(商家编码|商品单ID)[:：]/.test(line) ? i : -1
+                        )
+                        .filter(i => i >= 0);
+                    const tagStart = propIndexes.length
+                        ? Math.max(...propIndexes) + 1
+                        : lines.length;
+                    const tags = lines
+                        .slice(tagStart)
+                        .filter(
+                            line => !/^\\+\\d+$/.test(line)
+                                && line !== title
+                                && line !== spec
+                        );
+                    const actionCell = cells[idx.actions];
+                    const actions = actionCell
+                        ? Array.from(
+                            actionCell.querySelectorAll('button, a, [role=button]')
+                        )
+                            .filter(visible)
+                            .map(compact)
+                            .filter(text => text.length > 0 && text.length <= 20)
+                        : [];
+                    current.products.push({
+                        title: title || null,
+                        spec: spec || null,
+                        merchant_code: merchantMatch ? merchantMatch[1] : null,
+                        product_order_id: itemIdMatch ? itemIdMatch[1] : null,
+                        price: priceMatch ? priceMatch[1] : null,
+                        quantity: qtyMatch ? Number(qtyMatch[1]) : null,
+                        after_sale_status: cellText('afterSale') || null,
+                        order_status: orderStatus || null,
+                        ship_deadline_text: deadlineText || null,
+                        income: cellText('income') || null,
+                        receiver: cellText('receiver') || null,
+                        tags,
+                        available_actions: Array.from(new Set(actions)),
+                    });
+                }
+                return orders;
+            }"""
+        )
+        return raw
+
+    async def _locate_order_block(self, page: Page, order_id: str) -> tuple[int, int]:
+        info = await page.evaluate(
+            """orderId => {
+                const rows = Array.from(
+                    document.querySelectorAll('table tbody tr.aurora-table-row')
+                );
+                let start = rows.findIndex(
+                    row => row.getAttribute('data-row-key') === orderId
+                );
+                if (start < 0) {
+                    start = rows.findIndex(
+                        row => /pair-header-row|row-level-0/.test(
+                            String(row.className || '')
+                        ) && (row.textContent || '').includes(orderId)
+                    );
+                }
+                if (start < 0) return { start: -1, end: -1 };
+                let end = start + 1;
+                while (
+                    end < rows.length
+                    && !/pair-header-row|row-level-0/.test(
+                        String(rows[end].className || '')
+                    )
+                ) {
+                    end += 1;
+                }
+                return { start, end };
+            }""",
+            order_id,
+        )
+        if info["start"] < 0:
+            raise ActionError(
+                f"待发货列表中未找到订单 {order_id}（可能已发货、不存在或不在待发货标签中）"
+            )
+        if info["end"] <= info["start"] + 1:
+            raise ActionError(f"订单 {order_id} 未找到商品行")
+        return info["start"], info["end"]
+
+    async def _select_dialog_radio(self, dialog: Locator, text: str) -> None:
+        option = await self._visible_single(
+            dialog.locator("label.aurora-radio-wrapper").filter(
+                has_text=re.compile(rf"^\s*{re.escape(text)}\s*$")
+            ),
+            f"发货方式“{text}”",
+        )
+        class_name = await option.get_attribute("class") or ""
+        if "aurora-radio-wrapper-checked" in class_name:
+            return
+        if "aurora-radio-wrapper-disabled" in class_name:
+            raise ActionError(f"发货方式“{text}”在当前订单为置灰不可选状态")
+        await option.scroll_into_view_if_needed()
+        await option.click()
+        try:
+            await dialog.page.wait_for_function(
+                """text => Array.from(
+                    document.querySelectorAll(
+                        '.aurora-drawer-section label.aurora-radio-wrapper'
+                    )
+                ).some(el => /checked/.test(String(el.className || ''))
+                    && (el.innerText || '').replace(/\\s+/g, ' ').trim() === text)""",
+                arg=text,
+                timeout=3_000,
+            )
+        except PlaywrightTimeoutError:
+            raise ActionError(f"发货方式“{text}”点击后未进入选中状态") from None
+
+    @staticmethod
+    def _normalize_company_name(name: str) -> str:
+        return re.sub(r"[（(]\s*常用\s*[)）]", "", name).strip()
+
+    async def _select_logistics_company(
+        self, page: Page, dialog: Locator, company: str
+    ) -> str:
+        company_input = dialog.locator("#packages_0_company_code")
+        try:
+            await company_input.wait_for(state="visible", timeout=5_000)
+        except PlaywrightTimeoutError:
+            raise ActionError("发货弹窗未出现物流公司选择框") from None
+        await company_input.click()
+        await page.wait_for_timeout(250)
+        await company_input.fill(company)
+        await page.wait_for_timeout(600)
+        options = page.locator(
+            ".aurora-select-dropdown:visible .aurora-select-item-option"
+        )
+        try:
+            await options.first.wait_for(state="visible", timeout=5_000)
+        except PlaywrightTimeoutError:
+            raise ActionError(f"物流公司下拉未出现候选选项（输入：{company}）") from None
+        texts: list[str] = []
+        for index in range(await options.count()):
+            texts.append((await options.nth(index).inner_text()).strip())
+        normalized = [self._normalize_company_name(text) for text in texts]
+        target = self._normalize_company_name(company)
+        matches = [i for i, name in enumerate(normalized) if name == target]
+        if not matches:
+            matches = [i for i, name in enumerate(normalized) if target in name]
+        if len(matches) == 1:
+            chosen_index = matches[0]
+        elif not matches:
+            available = "、".join(normalized[:15])
+            raise ActionError(
+                f"未找到物流公司“{company}”，当前候选：{available or '无'}"
+            )
+        else:
+            available = "、".join(normalized[i] for i in matches)
+            raise ActionError(
+                f"物流公司“{company}”匹配到多个候选：{available}；请填写更完整的物流公司名称"
+            )
+        chosen_text = texts[chosen_index]
+        await options.nth(chosen_index).scroll_into_view_if_needed()
+        await options.nth(chosen_index).click()
+        try:
+            await page.wait_for_function(
+                """text => {
+                    const input = document.querySelector('#packages_0_company_code');
+                    const select = input ? input.closest('.aurora-select') : null;
+                    if (!select) return false;
+                    const value = select.querySelector('.aurora-select-content-value');
+                    const content = ((value && value.innerText) || '')
+                        .replace(/\\s+/g, ' ').trim();
+                    return content === text || content.includes(text);
+                }""",
+                arg=chosen_text,
+                timeout=3_000,
+            )
+        except PlaywrightTimeoutError:
+            raise ActionError(
+                f"物流公司“{chosen_text}”选择后回读不一致，未提交发货"
+            ) from None
+        return chosen_text
+
+    @staticmethod
+    def _clean_dialog_text(text: str) -> str:
+        stripped = text.strip()
+        cleaned = re.sub(
+            r"(?:\s*(?:我知道了|知道了|确定|确认|关闭|好的|取消|去查看|查看详情|继续发货))+$",
+            "",
+            stripped,
+        ).strip()
+        return cleaned or stripped
+
+    async def _wait_for_ship_feedback(
+        self, page: Page, timeout_ms: int = 30_000
+    ) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout_ms / 1000
+        dialogs: list[str] = []
+        toasts: list[str] = []
+        errors: list[str] = []
+        confirm_clicks = 0
+        while time.monotonic() < deadline:
+            await asyncio.sleep(0.3)
+            try:
+                state = await page.evaluate(
+                    """() => {
+                        const compact = el => (el.innerText || '')
+                            .replace(/\\s+/g, ' ').trim();
+                        const visible = el => {
+                            const rect = el.getBoundingClientRect();
+                            const style = getComputedStyle(el);
+                            return rect.width > 0 && rect.height > 0
+                                && style.display !== 'none'
+                                && style.visibility !== 'hidden'
+                                && style.opacity !== '0';
+                        };
+                        const drawer = Array.from(
+                            document.querySelectorAll(
+                                '.aurora-drawer-section[role=dialog]'
+                            )
+                        ).find(el => visible(el)
+                            && (el.innerText || '').includes('选择发货方式'));
+                        const errors = Array.from(
+                            document.querySelectorAll(
+                                '.aurora-form-item-explain-error, '
+                                + '[class*="form-item-explain-error"], '
+                                + '[class*="explain-error"]'
+                            )
+                        )
+                            .filter(visible)
+                            .map(compact)
+                            .filter(text => text.length > 0);
+                        const toasts = Array.from(
+                            document.querySelectorAll(
+                                '.aurora-message, .aurora-message-notice, '
+                                + '.auxo-message, .auxo-message-notice, '
+                                + '.aurora-notification, .auxo-notification, '
+                                + '[class*="message-notice"], [class*="MessageNotice"], '
+                                + '[class*="toast"], [class*="Toast"], '
+                                + '[class*="notification-notice"], '
+                                + '.aurora-alert, .auxo-alert, [class*="alert-error"], '
+                                + '[role=alert], [role=status]'
+                            )
+                        )
+                            .filter(visible)
+                            .map(el => compact(el).slice(0, 200))
+                            .filter(text => text.length > 0);
+                        const otherDialogs = Array.from(
+                            document.querySelectorAll('[role=dialog]')
+                        )
+                            .filter(visible)
+                            .filter(el => !(el.innerText || '').includes('选择发货方式'))
+                            .map(el => ({
+                                text: compact(el).slice(0, 400),
+                                buttons: Array.from(
+                                    el.querySelectorAll('button, [role=button], a')
+                                )
+                                    .filter(visible)
+                                    .map(compact)
+                                    .filter(
+                                        text => text.length > 0 && text.length <= 20
+                                    ),
+                            }));
+                        return {
+                            drawer_open: !!drawer,
+                            errors: Array.from(new Set(errors)),
+                            toasts: Array.from(new Set(toasts)),
+                            other_dialogs: otherDialogs,
+                        };
+                    }"""
+                )
+            except PlaywrightError:
+                await asyncio.sleep(0.5)
+                try:
+                    await page.wait_for_load_state("domcontentloaded", timeout=5_000)
+                except PlaywrightError:
+                    pass
+                continue
+
+            for text in state["errors"]:
+                if text not in errors:
+                    errors.append(text)
+            for text in state["toasts"]:
+                if text not in toasts:
+                    toasts.append(text)
+
+            if state["other_dialogs"]:
+                dialog_texts = [
+                    self._clean_dialog_text(dialog["text"])
+                    for dialog in state["other_dialogs"]
+                    if dialog["text"]
+                ]
+                for text in dialog_texts:
+                    if text and text not in dialogs:
+                        dialogs.append(text)
+                error_dialog_texts = [
+                    text
+                    for text in dialog_texts
+                    if text
+                    and PLATFORM_ERROR_PATTERN.search(text)
+                    and not re.search(r"成功|已发货", text)
+                ]
+                if error_dialog_texts:
+                    for text in error_dialog_texts:
+                        if text not in errors:
+                            errors.append(text)
+                    return {
+                        "outcome": "dialog_error",
+                        "dialogs": dialogs,
+                        "toasts": toasts,
+                        "errors": errors,
+                    }
+                dialog_locator = page.locator("[role=dialog]").filter(
+                    has_not_text="选择发货方式"
+                )
+                visible_dialogs = []
+                for index in range(await dialog_locator.count()):
+                    candidate = dialog_locator.nth(index)
+                    if await candidate.is_visible():
+                        visible_dialogs.append(candidate)
+                if len(visible_dialogs) == 1 and confirm_clicks < 3:
+                    names = "|".join(re.escape(name) for name in SHIP_CONFIRM_NAMES)
+                    confirm = visible_dialogs[0].locator(
+                        "button, a, [role=button]"
+                    ).filter(has_text=re.compile(rf"^\s*(?:{names})\s*$"))
+                    visible_buttons = []
+                    for index in range(await confirm.count()):
+                        button = confirm.nth(index)
+                        if await button.is_visible():
+                            visible_buttons.append(button)
+                    if len(visible_buttons) == 1:
+                        await visible_buttons[0].click()
+                        confirm_clicks += 1
+                        await asyncio.sleep(0.4)
+                        continue
+                return {
+                    "outcome": "dialog_unhandled",
+                    "dialogs": dialogs,
+                    "toasts": toasts,
+                    "errors": errors,
+                    "unhandled_dialog": "；".join(dialogs),
+                }
+
+            if errors:
+                return {
+                    "outcome": "validation_error",
+                    "dialogs": dialogs,
+                    "toasts": toasts,
+                    "errors": errors,
+                }
+            if any(
+                re.search(r"成功|已发货|发货完成|操作完成", text)
+                for text in toasts
+            ):
+                return {
+                    "outcome": "success",
+                    "dialogs": dialogs,
+                    "toasts": toasts,
+                    "errors": errors,
+                }
+            failed_toasts = [
+                text for text in toasts if PLATFORM_ERROR_PATTERN.search(text)
+            ]
+            if failed_toasts:
+                return {
+                    "outcome": "error_toast",
+                    "dialogs": dialogs,
+                    "toasts": toasts,
+                    "errors": failed_toasts,
+                }
+            if not state["drawer_open"]:
+                return {
+                    "outcome": "drawer_closed",
+                    "dialogs": dialogs,
+                    "toasts": toasts,
+                    "errors": errors,
+                }
+        return {
+            "outcome": "timeout",
+            "dialogs": dialogs,
+            "toasts": toasts,
+            "errors": errors,
+        }
+
+    async def _read_order_status_from_all(
+        self, page: Page, order_id: str, tracking_number: str
+    ) -> dict[str, Any] | None:
+        info = await page.evaluate(
+            """({ orderId, tracking }) => {
+                const compact = el => (el.innerText || '')
+                    .replace(/\\s+/g, ' ').trim();
+                const table = document.querySelector('table');
+                const headerCells = table
+                    ? Array.from(table.querySelectorAll('thead th, thead td'))
+                    : [];
+                const headers = headerCells
+                    .filter(th => !/selection-column/.test(String(th.className || '')))
+                    .map(th => compact(th));
+                let statusIndex = headers.findIndex(
+                    text => text.includes('订单状态')
+                );
+                if (statusIndex < 0) statusIndex = 3;
+                const rows = Array.from(
+                    document.querySelectorAll('table tbody tr.aurora-table-row')
+                );
+                let start = rows.findIndex(
+                    row => row.getAttribute('data-row-key') === orderId
+                );
+                if (start < 0) {
+                    start = rows.findIndex(
+                        row => /pair-header-row|row-level-0/.test(
+                            String(row.className || '')
+                        ) && (row.textContent || '').includes(orderId)
+                    );
+                }
+                if (start < 0) return null;
+                let end = start + 1;
+                while (
+                    end < rows.length
+                    && !/pair-header-row|row-level-0/.test(
+                        String(rows[end].className || '')
+                    )
+                ) {
+                    end += 1;
+                }
+                const statuses = [];
+                let rowText = '';
+                for (let i = start + 1; i < end; i += 1) {
+                    const cells = Array.from(
+                        rows[i].querySelectorAll('td')
+                    ).filter(
+                        td => !/selection-column/.test(String(td.className || ''))
+                    );
+                    const statusCell = cells[statusIndex];
+                    if (statusCell) statuses.push(compact(statusCell));
+                    rowText += ' ' + compact(rows[i]);
+                }
+                return {
+                    order_id: orderId,
+                    product_count: Math.max(0, end - start - 1),
+                    order_statuses: statuses,
+                    tracking_number_visible: (rowText || '').includes(tracking),
+                    row_text: rowText.trim().slice(0, 600),
+                };
+            }""",
+            {"orderId": order_id, "tracking": tracking_number},
+        )
+        if info is None:
+            return None
+        return {
+            "order_id": info["order_id"],
+            "product_count": info["product_count"],
+            "order_statuses": info["order_statuses"],
+            "tracking_number_visible": info["tracking_number_visible"],
+            "row_text": info["row_text"],
+        }
 
     async def _change_batch(
         self,
@@ -545,6 +3467,8 @@ class BrowserActions:
         action_names: tuple[str, ...],
         success_markers: tuple[str, ...],
         confirm_names: tuple[str, ...],
+        list_url: str | None = None,
+        expect_removed: bool = False,
     ) -> dict[str, Any]:
         raw_ids = payload.get("platform_item_ids")
         if not isinstance(raw_ids, list) or not raw_ids or not all(
@@ -559,7 +3483,9 @@ class BrowserActions:
         # 阶段 1：全量只读预检，任一商品不通过则整批不执行
         precheck_failures = []
         for item_id in item_ids:
-            reason = await self._precheck_listing_action(item_id, action_names)
+            reason = await self._precheck_listing_action(
+                item_id, action_names, list_url
+            )
             if reason is not None:
                 precheck_failures.append(
                     {"platform_item_id": item_id, "status": "failed", "error": reason}
@@ -583,6 +3509,8 @@ class BrowserActions:
                     action_names=action_names,
                     success_markers=success_markers,
                     confirm_names=confirm_names,
+                    list_url=list_url,
+                    expect_removed=expect_removed,
                 )
             except ActionError as exc:
                 results.append(
@@ -615,11 +3543,14 @@ class BrowserActions:
         }
 
     async def _precheck_listing_action(
-        self, item_id: str, action_names: tuple[str, ...]
+        self,
+        item_id: str,
+        action_names: tuple[str, ...],
+        list_url: str | None = None,
     ) -> str | None:
         """只读预检：能唯一定位商品且操作按钮唯一可见时返回 None，否则返回原因。"""
         try:
-            rows = await self._open_and_search(item_id)
+            rows = await self._open_and_search(item_id, list_url)
             if len(rows) != 1:
                 return f"搜索结果为 {len(rows)} 条"
             await self._row_action(rows[0], action_names)
@@ -634,8 +3565,10 @@ class BrowserActions:
         action_names: tuple[str, ...],
         success_markers: tuple[str, ...],
         confirm_names: tuple[str, ...],
+        list_url: str | None = None,
+        expect_removed: bool = False,
     ) -> dict[str, Any]:
-        rows = await self._open_and_search(platform_item_id)
+        rows = await self._open_and_search(platform_item_id, list_url)
         if len(rows) != 1:
             raise ActionError(
                 f"商品 {platform_item_id} 的搜索结果为 {len(rows)} 条，未执行页面操作"
@@ -644,9 +3577,23 @@ class BrowserActions:
         action = await self._row_action(row, action_names)
         await action.click()
         await self._confirm_dialog(row.page, confirm_names)
-        verified = await self._wait_for_row_markers(
-            row.page, platform_item_id, success_markers
-        )
+        if expect_removed:
+            verified = await self._wait_for_row_removed(
+                row.page, platform_item_id
+            )
+            if not verified:
+                # 列表未自动刷新时，重新打开状态分类页确认该商品已不在此分类
+                try:
+                    remaining = await self._open_and_search(
+                        platform_item_id, list_url
+                    )
+                    verified = len(remaining) == 0
+                except ActionError:
+                    verified = False
+        else:
+            verified = await self._wait_for_row_markers(
+                row.page, platform_item_id, success_markers
+            )
         return {
             "platform_item_id": platform_item_id,
             "status": "completed" if verified else "unverified",
@@ -659,8 +3606,10 @@ class BrowserActions:
             ),
         }
 
-    async def _open_and_search(self, query: str) -> list[Locator]:
-        page = await self.session.open(self.settings.all_list_url)
+    async def _open_and_search(
+        self, query: str, list_url: str | None = None
+    ) -> list[Locator]:
+        page = await self.session.open(list_url or self.settings.all_list_url)
         await self.session.ensure_authenticated()
         search = await self._visible_single(
             page.locator(
@@ -761,14 +3710,34 @@ class BrowserActions:
             return False
         return True
 
+    async def _wait_for_row_removed(
+        self, page: Page, platform_item_id: str, timeout_ms: int = 5_000
+    ) -> bool:
+        try:
+            await page.wait_for_function(
+                """itemId => !Array.from(
+                    document.querySelectorAll('table tbody tr.ecom-g-table-row')
+                ).some(row => (row.textContent || '').includes(itemId))""",
+                arg=platform_item_id,
+                timeout=timeout_ms,
+            )
+        except PlaywrightTimeoutError:
+            return False
+        return True
+
     async def _row_action(
         self, row: Locator, action_names: tuple[str, ...]
     ) -> Locator:
         names = "|".join(re.escape(name) for name in action_names)
+        locator = row.locator("button, a, [role=button]").filter(
+            has_text=re.compile(rf"^\s*(?:{names})\s*$")
+        )
+        try:
+            await locator.first.wait_for(state="visible", timeout=5_000)
+        except PlaywrightTimeoutError:
+            pass
         return await self._visible_single(
-            row.locator("button, a, [role=button]").filter(
-                has_text=re.compile(rf"^\s*(?:{names})\s*$")
-            ),
+            locator,
             f"商品行操作（{'/'.join(action_names)}）",
         )
 

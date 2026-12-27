@@ -1,4 +1,5 @@
 from ecom_agent.agents.agent_factory import AgentFactory
+from ecom_agent.middlewares.human_confirm import HumanKeyInfoMiddleware
 from ecom_agent.utils.trace_wrapper import trace_wrapper
 
 
@@ -11,6 +12,10 @@ class DouyinShopAgentFactory(AgentFactory):
     @property
     def name(self) -> str:
         return "douyin_shop_agent"
+
+    def get_middlewares(self):
+        # 高风险工具执行前 interrupt，人工确认/填写商品 ID、价格、库存、物流单号等关键信息
+        return [HumanKeyInfoMiddleware()]
 
 
 douyin_shop_agent_factory = DouyinShopAgentFactory()
