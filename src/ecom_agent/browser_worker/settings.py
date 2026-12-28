@@ -40,12 +40,27 @@ class WorkerSettings(BaseSettingsWithEnv):
     )
     coupon_list_url: str = "https://fxg.jinritemai.com/ffa/marketing/coupon/home?tab=manage"
     alliance_url: str = "https://fxg.jinritemai.com/ffa/buyin/shop_smallshop"
+    im_workspace_url: str = "https://im.jinritemai.com/pc_seller_v2/main/workspace"
+    im_knowledge_base_url: str = (
+        "https://im.jinritemai.com/pc_seller_v2/main/intelligent/subApp/knowledge-base"
+    )
+    im_knowledge_doc_url: str = (
+        "https://im.jinritemai.com/pc_seller_v2/main/intelligent/subApp/knowledge-base/document-management"
+    )
     profile_dir: Path = Path.home() / ".ecom_agent" / "browser-profile"
     qr_image_path: Path = Path("artifacts") / "login-qr.png"
+    # 登录二维码上传到阿里云 OSS；未配置时退回本地 file:// 地址（仅本机可用）
+    oss_endpoint: str | None = None
+    oss_bucket: str | None = None
+    oss_access_key_id: str | None = None
+    oss_access_key_secret: str | None = None
+    oss_qr_object_key: str = "login-qr/latest.png"
+    oss_qr_url_expires_seconds: int = 600
     channel: str | None = "msedge"
     headless: bool = False
     timeout_ms: int = 30_000
     slow_mo_ms: int = 0
+    action_timeout_seconds: int = 150
 
     model_config = {
         "env_prefix": "BROWSER_WORKER_",

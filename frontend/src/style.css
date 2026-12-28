@@ -1472,6 +1472,11 @@ button {
   transition: transform 0.15s ease, filter 0.15s ease, background 0.15s ease;
 }
 
+.send-btn.stopping {
+  background: #ef4444;
+  box-shadow: 0 8px 18px rgba(239, 68, 68, 0.28);
+}
+
 .send-btn:hover:not(:disabled) {
   transform: translateY(-1px);
   filter: brightness(1.06);
@@ -1783,6 +1788,248 @@ button {
   word-break: break-word;
 }
 
+/* ============ 登录二维码区域 ============ */
+.qr-login-card {
+  width: min(880px, calc(100% - 40px));
+  margin: 12px auto 0;
+  padding: 14px 16px;
+  flex-shrink: 0;
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  box-shadow: var(--shadow-md);
+  z-index: 4;
+}
+
+.qr-card-main {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.qr-thumb {
+  position: relative;
+  width: 148px;
+  height: 148px;
+  flex-shrink: 0;
+  padding: 6px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: #fff;
+  cursor: zoom-in;
+  overflow: hidden;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.qr-thumb:hover:not(:disabled) {
+  border-color: #a5b4fc;
+  box-shadow: 0 8px 22px rgba(79, 70, 229, 0.16);
+}
+
+.qr-thumb:disabled {
+  cursor: default;
+}
+
+.qr-thumb img {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: contain;
+  border-radius: 6px;
+  transition: transform 0.18s ease;
+}
+
+.qr-thumb:hover:not(:disabled) img {
+  transform: scale(1.03);
+}
+
+.qr-zoom-hint {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 4px 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: #fff;
+  background: rgba(15, 23, 42, 0.62);
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+.qr-thumb:hover:not(:disabled) .qr-zoom-hint {
+  opacity: 1;
+}
+
+.qr-load-error {
+  padding: 0 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+  text-align: center;
+}
+
+.qr-card-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.qr-card-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.qr-card-desc {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text);
+}
+
+.qr-card-tip {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.qr-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.qr-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  background: #fff;
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.qr-btn:hover:not(:disabled) {
+  border-color: #c7d2fe;
+  background: #f5f7ff;
+  color: var(--primary);
+}
+
+.qr-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.qr-btn.primary {
+  border-color: transparent;
+  background: var(--gradient);
+  color: #fff;
+  box-shadow: 0 6px 16px rgba(99, 102, 241, 0.28);
+}
+
+.qr-btn.primary:hover:not(:disabled) {
+  background: var(--gradient);
+  color: #fff;
+  filter: brightness(1.06);
+}
+
+.qr-btn.ghost {
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+}
+
+.qr-btn.ghost:hover:not(:disabled) {
+  background: #f1f5f9;
+  color: var(--text);
+}
+
+/* 二维码放大弹层 */
+.qr-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(15, 23, 42, 0.62);
+  backdrop-filter: blur(4px);
+}
+
+.qr-modal-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 24px 24px 18px;
+  border-radius: 20px;
+  background: #fff;
+  box-shadow: var(--shadow-lg);
+}
+
+.qr-modal-img {
+  width: min(360px, 72vw);
+  height: min(360px, 72vw);
+  padding: 10px;
+  display: block;
+  object-fit: contain;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: #fff;
+}
+
+.qr-modal-caption {
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.qr-modal-actions {
+  display: flex;
+  gap: 10px;
+}
+
+.qr-modal-close {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  width: 30px;
+  height: 30px;
+  display: grid;
+  place-items: center;
+  border: none;
+  border-radius: 999px;
+  background: #f1f5f9;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.qr-modal-close:hover {
+  background: #e2e8f0;
+  color: var(--text);
+}
+
 /* ============ 响应式 ============ */
 @media (max-width: 920px) {
   .app {
@@ -1831,5 +2078,20 @@ button {
 
   .composer-wrap {
     padding: 8px 12px 12px;
+  }
+
+  .qr-login-card {
+    width: calc(100% - 24px);
+    padding: 12px;
+  }
+
+  .qr-card-main {
+    align-items: flex-start;
+    gap: 12px;
+  }
+
+  .qr-thumb {
+    width: 112px;
+    height: 112px;
   }
 }

@@ -1,3 +1,4 @@
+import logging
 from typing import Literal
 
 import httpx
@@ -8,29 +9,37 @@ from ecom_agent.config.nacos.nacos_access_token import get_access_token
 from ecom_agent.config.nacos_settings import nacos_settings
 from ecom_agent.utils.func_tools import func_cache
 
+_logger = logging.getLogger(__name__)
+
 type ConfigName = Literal["ecom_config"]
 _GROUP_NAME = "ecom_agent"
 
 
 @func_cache(ttl=nacos_settings.ttl, lazy=True)
 async def _get_config_content(config_name: ConfigName) -> str | None:
-    access_token = await get_access_token()
-    async with httpx.AsyncClient(
-        base_url=nacos_settings.server_address, headers={"accessToken": access_token}
-    ) as client:
-        response = await client.get(
-            "/nacos/v3/client/cs/config",
-            params={
-                "namespaceId": nacos_settings.namespace_id,
-                "groupName": _GROUP_NAME,
-                "dataId": config_name,
-            },
-        )
-        response.raise_for_status()
-        payload = response.json()
-    if payload["code"] != 0:
+    try:
+        access_token = await get_access_token()
+        async with httpx.AsyncClient(
+            base_url=nacos_settings.server_address,
+            headers={"accessToken": access_token},
+            timeout=10,
+        ) as client:
+            response = await client.get(
+                "/nacos/v3/client/cs/config",
+                params={
+                    "namespaceId": nacos_settings.namespace_id,
+                    "groupName": _GROUP_NAME,
+                    "dataId": config_name,
+                },
+            )
+            response.raise_for_status()
+            payload = response.json()
+    except (httpx.HTTPError, ValueError, KeyError) as exc:
+        _logger.warning("读取 Nacos 通用配置失败（%s）：%s", config_name, exc)
         return None
-    return payload["data"]["content"]
+    if not isinstance(payload, dict) or payload.get("code") != 0:
+        return None
+    return str((payload.get("data") or {}).get("content") or "")
 
 
 async def get_config[T: BaseModel](config_name: ConfigName, schema: type[T]) -> T:

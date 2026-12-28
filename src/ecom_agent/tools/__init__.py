@@ -1,11 +1,21 @@
 from langchain_core.tools import BaseTool
 
+from ecom_agent.tools.market import (
+    market_hot_product_negative_reviews,
+    market_hot_products,
+)
 from ecom_agent.tools.media import video_pipeline_run
 from ecom_agent.tools.shop import (
     aftersale_detail,
+    aftersale_approve_refund,
     aftersale_list,
     alliance_status,
     coupon_list,
+    im_conversations,
+    im_messages,
+    im_knowledge_doc_upload,
+    im_product_property_add,
+    im_send_message,
     listing_all,
     listing_approved,
     listing_attributes_update,
@@ -55,9 +65,17 @@ _AVAILABLE_TOOLS: dict[str, BaseTool] = {
     "order_ship": order_ship,
     "aftersale_list": aftersale_list,
     "aftersale_detail": aftersale_detail,
+    "aftersale_approve_refund": aftersale_approve_refund,
     "coupon_list": coupon_list,
     "alliance_status": alliance_status,
+    "im_conversations": im_conversations,
+    "im_messages": im_messages,
+    "im_send_message": im_send_message,
+    "im_product_property_add": im_product_property_add,
+    "im_knowledge_doc_upload": im_knowledge_doc_upload,
     "video_pipeline_run": video_pipeline_run,
+    "market_hot_products": market_hot_products,
+    "market_hot_product_negative_reviews": market_hot_product_negative_reviews,
 }
 
 

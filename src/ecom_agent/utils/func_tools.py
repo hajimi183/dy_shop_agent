@@ -11,6 +11,7 @@ from typing import Any
 
 _logger = logging.getLogger(__name__)
 _refresh_executor = ThreadPoolExecutor(thread_name_prefix="func-cache-refresh")
+_background_tasks: set[asyncio.Task[Any]] = set()
 
 
 def _freeze(value: Any) -> Any:
@@ -60,6 +61,9 @@ def func_cache(*, ttl: int = 120, lazy: bool = False):
                 future.set_result(result)
             else:
                 future.set_exception(error)
+                # 后台刷新失败时无人 await，提前读取异常避免 "Future exception was never retrieved"
+                if not future.cancelled():
+                    future.exception()
 
         def get_state(key):
             """在锁内决定返回缓存、等待计算，还是发起一次计算。"""
@@ -104,9 +108,11 @@ def func_cache(*, ttl: int = 120, lazy: bool = False):
                 if state in ("compute", "refresh"):
                     assert future is not None
                     try:
-                        asyncio.get_running_loop().create_task(
+                        task = asyncio.get_running_loop().create_task(
                             calculate_async(key, future, args, kwargs, background=state == "refresh")
                         )
+                        _background_tasks.add(task)
+                        task.add_done_callback(_background_tasks.discard)
                     except BaseException as exc:
                         publish(key, future, error=exc)
                         if state == "refresh":

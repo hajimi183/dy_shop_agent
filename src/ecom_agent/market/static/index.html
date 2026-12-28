@@ -1,0 +1,1267 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>蝉妈妈选品查询 · 抖音商品对比</title>
+  <style>
+    :root {
+      --bg: #f5f6fa;
+      --card: #ffffff;
+      --ink: #111827;
+      --text: #334155;
+      --muted: #64748b;
+      --border: #e5e7eb;
+      --primary: #e85d3f;
+      --primary-soft: #fff1ec;
+      --green: #16a34a;
+      --red: #dc2626;
+      --blue: #2563eb;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+        "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+      font-size: 14px;
+      line-height: 1.55;
+    }
+    .wrap {
+      max-width: 1360px;
+      margin: 0 auto;
+      padding: 22px 20px 40px;
+    }
+    header.top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      margin-bottom: 16px;
+      flex-wrap: wrap;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 21px;
+      color: var(--ink);
+      letter-spacing: 0.2px;
+    }
+    .brand p {
+      margin: 4px 0 0;
+      color: var(--muted);
+      font-size: 12.5px;
+    }
+    .notice {
+      display: none;
+      margin-bottom: 14px;
+      padding: 10px 14px;
+      border-radius: 10px;
+      background: #fffbeb;
+      border: 1px solid #fde68a;
+      color: #92400e;
+      font-size: 12.5px;
+    }
+    .notice.show { display: block; }
+    .notice.error {
+      background: #fef2f2;
+      border-color: #fecaca;
+      color: #991b1b;
+    }
+    .panel {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      box-shadow: 0 6px 22px rgba(15, 23, 42, 0.05);
+    }
+    .form-panel {
+      padding: 16px;
+      margin-bottom: 14px;
+    }
+    form.search-form {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: flex-end;
+    }
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      min-width: 120px;
+    }
+    .field.keyword { flex: 1 1 240px; min-width: 220px; }
+    .field label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+    }
+    input, select {
+      height: 38px;
+      padding: 0 11px;
+      border: 1px solid #d1d5db;
+      border-radius: 9px;
+      background: #fff;
+      color: var(--ink);
+      font-size: 14px;
+      outline: none;
+      font-family: inherit;
+    }
+    input:focus, select:focus {
+      border-color: var(--primary);
+      box-shadow: 0 0 0 3px rgba(232, 93, 63, 0.12);
+    }
+    button {
+      height: 38px;
+      padding: 0 16px;
+      border-radius: 9px;
+      border: 1px solid transparent;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      font-family: inherit;
+      transition: all 0.15s ease;
+    }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    .btn-primary {
+      background: var(--primary);
+      color: #fff;
+      box-shadow: 0 6px 16px rgba(232, 93, 63, 0.25);
+    }
+    .btn-primary:hover:not(:disabled) { filter: brightness(1.05); }
+    .btn-ghost {
+      background: #fff;
+      border-color: #d1d5db;
+      color: var(--text);
+    }
+    .btn-ghost:hover:not(:disabled) {
+      border-color: var(--primary);
+      color: var(--primary);
+      background: var(--primary-soft);
+    }
+    .summary {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px 18px;
+      align-items: center;
+      margin: 0 2px 12px;
+      color: var(--muted);
+      font-size: 12.5px;
+    }
+    .summary strong { color: var(--ink); }
+    .tag {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 9px;
+      border-radius: 999px;
+      background: var(--primary-soft);
+      color: var(--primary);
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .table-panel { overflow: hidden; }
+    .table-scroll { overflow-x: auto; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      min-width: 1120px;
+    }
+    thead th {
+      position: sticky;
+      top: 0;
+      z-index: 1;
+      padding: 11px 10px;
+      text-align: left;
+      font-size: 12.5px;
+      font-weight: 700;
+      color: #475569;
+      background: #f8fafc;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    tbody td {
+      padding: 11px 10px;
+      border-bottom: 1px solid #f1f5f9;
+      vertical-align: middle;
+    }
+    tbody tr:hover { background: #fcfdff; }
+    tbody tr:last-child td { border-bottom: none; }
+    .rank {
+      width: 46px;
+      text-align: center;
+      font-weight: 700;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+    .rank.top { color: var(--primary); }
+    .product {
+      display: flex;
+      gap: 10px;
+      align-items: flex-start;
+      min-width: 300px;
+      max-width: 480px;
+    }
+    .thumb {
+      width: 56px;
+      height: 56px;
+      flex-shrink: 0;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #f1f5f9;
+      object-fit: cover;
+      display: block;
+    }
+    .product-info { min-width: 0; }
+    .product-title {
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      color: var(--ink);
+      font-weight: 600;
+      text-decoration: none;
+      line-height: 1.45;
+    }
+    .product-title:hover { color: var(--primary); }
+    .product-meta {
+      margin-top: 4px;
+      color: var(--muted);
+      font-size: 12px;
+      line-height: 1.45;
+      word-break: break-word;
+    }
+    .price { font-weight: 700; color: var(--ink); white-space: nowrap; }
+    .price.masked { color: #b45309; font-weight: 600; font-size: 12.5px; }
+    .sales-main { font-weight: 700; color: var(--ink); white-space: nowrap; }
+    .sales-sub { color: var(--muted); font-size: 12px; margin-top: 2px; white-space: nowrap; }
+    .channel { font-size: 12px; color: var(--text); white-space: nowrap; }
+    .channel div { margin: 1px 0; }
+    .channel span { color: var(--muted); }
+    .link-btn {
+      color: var(--blue);
+      text-decoration: none;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .link-btn:hover { text-decoration: underline; }
+    .empty, .loading {
+      padding: 46px 20px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 13.5px;
+    }
+    .spinner {
+      display: inline-block;
+      width: 16px;
+      height: 16px;
+      margin-right: 6px;
+      vertical-align: -3px;
+      border: 2px solid #e5e7eb;
+      border-top-color: var(--primary);
+      border-radius: 50%;
+      animation: spin 0.8s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .pager {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      padding: 14px;
+      border-top: 1px solid var(--border);
+      background: #fff;
+    }
+    .pager span { color: var(--muted); font-size: 13px; }
+    footer.note {
+      margin-top: 16px;
+      color: var(--muted);
+      font-size: 12px;
+      line-height: 1.7;
+    }
+    .selection-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding: 12px 16px;
+      margin-bottom: 12px;
+    }
+    .selection-bar .hint { color: var(--muted); font-size: 12px; margin-left: 6px; }
+    .selection-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+    .check-col { width: 38px; text-align: center; padding-left: 8px !important; padding-right: 4px !important; }
+    .row-check, #checkAll {
+      width: 16px;
+      height: 16px;
+      accent-color: var(--primary);
+      cursor: pointer;
+      vertical-align: -2px;
+    }
+    .links-cell { white-space: nowrap; }
+    .links-cell .link-btn { display: block; margin: 2px 0; font-size: 12.5px; }
+    .link-btn.secondary { color: var(--muted); font-weight: 500; }
+    .link-btn.secondary:hover { color: var(--primary); }
+    .detail-section { margin-top: 22px; }
+    .detail-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding: 16px 18px;
+      border-bottom: 1px solid var(--border);
+    }
+    .detail-head h2 { margin: 0; font-size: 17px; color: var(--ink); }
+    .detail-head p { margin: 4px 0 0; color: var(--muted); font-size: 12.5px; }
+    .detail-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+    .detail-body { padding: 16px 18px 20px; }
+    .detail-cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+      gap: 14px;
+      margin-bottom: 18px;
+    }
+    .detail-card {
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+      background: #fff;
+      display: flex;
+      flex-direction: column;
+    }
+    .detail-gallery { background: #f8fafc; padding: 10px; }
+    .gallery-main {
+      display: block;
+      width: 100%;
+      height: 190px;
+      object-fit: contain;
+      border-radius: 8px;
+      background: #fff;
+      border: 1px solid #eef2f7;
+    }
+    .gallery-thumbs { display: flex; gap: 6px; margin-top: 8px; overflow-x: auto; }
+    .gallery-thumbs a {
+      flex: 0 0 48px;
+      height: 48px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      overflow: hidden;
+      background: #fff;
+    }
+    .gallery-thumbs img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .detail-card-content { padding: 12px 14px 14px; display: flex; flex-direction: column; gap: 8px; flex: 1; }
+    .detail-card-title {
+      color: var(--ink);
+      font-weight: 700;
+      text-decoration: none;
+      font-size: 14px;
+      line-height: 1.45;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+    .detail-card-title:hover { color: var(--primary); }
+    .detail-card-sub { color: var(--muted); font-size: 12px; line-height: 1.5; }
+    .detail-price { font-size: 18px; font-weight: 800; color: var(--primary); }
+    .detail-price.masked { font-size: 13px; color: #b45309; font-weight: 600; }
+    .detail-stats {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 6px 10px;
+      margin-top: 2px;
+    }
+    .detail-stat {
+      background: #f8fafc;
+      border-radius: 8px;
+      padding: 6px 8px;
+      min-width: 0;
+    }
+    .detail-stat .k { color: var(--muted); font-size: 11px; display: block; }
+    .detail-stat .v { color: var(--ink); font-weight: 700; font-size: 12.5px; display: block; word-break: break-word; }
+    .detail-links { display: flex; gap: 12px; flex-wrap: wrap; margin-top: auto; padding-top: 4px; }
+    .detail-error {
+      padding: 18px 14px;
+      color: #991b1b;
+      background: #fef2f2;
+      font-size: 13px;
+    }
+    .detail-table-panel { overflow: hidden; }
+    .detail-table-panel table { min-width: 1720px; }
+    .douyin-block {
+      border-top: 1px dashed var(--border);
+      padding-top: 9px;
+      margin-top: 3px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .douyin-block-title {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      align-items: center;
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+    .douyin-intro {
+      font-size: 12px;
+      color: var(--text);
+      line-height: 1.65;
+      background: #f8fafc;
+      border-radius: 8px;
+      padding: 7px 9px;
+      word-break: break-word;
+    }
+    .douyin-strip { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px; }
+    .douyin-strip a {
+      flex: 0 0 62px;
+      height: 62px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      overflow: hidden;
+      background: #fff;
+    }
+    .douyin-strip img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .dy-intro-cell {
+      min-width: 220px;
+      max-width: 300px;
+      font-size: 12px;
+      color: var(--text);
+      line-height: 1.6;
+      word-break: break-word;
+    }
+    .dy-thumbs { display: flex; gap: 4px; align-items: center; flex-wrap: wrap; max-width: 190px; }
+    .dy-thumbs img { width: 36px; height: 36px; object-fit: cover; border-radius: 4px; border: 1px solid var(--border); background: #fff; }
+    .dy-count { color: var(--muted); font-size: 11.5px; margin-top: 3px; }
+    .param-card {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+      background: #fff;
+    }
+    .param-card-title {
+      padding: 8px 10px;
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--ink);
+      background: #f8fafc;
+      border-bottom: 1px solid #eef2f7;
+    }
+    .param-rows { padding: 2px 10px 6px; }
+    .param-row {
+      display: flex;
+      gap: 10px;
+      padding: 7px 0;
+      border-bottom: 1px dashed #eef2f7;
+      font-size: 12.5px;
+      line-height: 1.55;
+    }
+    .param-row:last-child { border-bottom: none; }
+    .param-key { color: var(--muted); flex: 0 0 78px; }
+    .param-val { color: var(--ink); flex: 1; min-width: 0; word-break: break-word; }
+    .douyin-comments { display: flex; flex-direction: column; gap: 6px; }
+    .comment-item {
+      background: #f8fafc;
+      border-radius: 8px;
+      padding: 7px 9px;
+      font-size: 12px;
+      color: var(--text);
+      line-height: 1.55;
+      word-break: break-word;
+    }
+    .comment-item .who { color: var(--muted); margin-right: 4px; }
+    .detail-table-panel .mini-thumb { width: 46px; height: 46px; object-fit: cover; border-radius: 6px; border: 1px solid var(--border); background: #fff; flex-shrink: 0; }
+    @media (max-width: 640px) {
+      .wrap { padding: 14px 10px 28px; }
+      .field.keyword { flex-basis: 100%; }
+      .form-panel { padding: 12px; }
+      .detail-body { padding: 12px; }
+      .detail-head { padding: 12px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="top">
+      <div class="brand">
+        <h1>蝉妈妈选品查询 · 抖音商品对比</h1>
+        <p>选择关键词、排序方式与时间范围，直接返回抖音商品列表对比数据</p>
+      </div>
+      <div style="display:flex;gap:9px;align-items:center">
+        <a href="/reviews" style="display:inline-flex;align-items:center;height:36px;padding:0 14px;border-radius:9px;background:#fff;border:1px solid #e5e7eb;color:#334155;font-size:13px;font-weight:600;text-decoration:none">差评数据库</a>
+      </div>
+    </header>
+
+    <div id="notice" class="notice"></div>
+
+    <section class="panel form-panel">
+      <form id="searchForm" class="search-form">
+        <div class="field keyword">
+          <label for="keyword">关键词</label>
+          <input id="keyword" name="keyword" value="扳手" placeholder="例如：扳手" autocomplete="off" />
+        </div>
+        <div class="field">
+          <label for="sort">排序方式</label>
+          <select id="sort" name="sort">
+            <option value="sales_desc" selected>销量最高</option>
+            <option value="sales_asc">销量最低</option>
+            <option value="price_asc">价格从低到高</option>
+            <option value="price_desc">价格从高到低</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="dayType">时间范围</label>
+          <select id="dayType" name="dayType">
+            <option value="1" selected>昨天</option>
+            <option value="7">近 7 天（需会员）</option>
+            <option value="30">近 30 天（需会员）</option>
+          </select>
+        </div>
+        <div class="field" style="min-width: 96px">
+          <label for="size">每页条数</label>
+          <select id="size" name="size">
+            <option value="10">10</option>
+            <option value="20" selected>20</option>
+            <option value="50">50</option>
+          </select>
+        </div>
+        <button type="submit" id="searchBtn" class="btn-primary">搜索</button>
+        <button type="button" id="exportBtn" class="btn-ghost" disabled>导出 CSV</button>
+      </form>
+    </section>
+
+    <div id="summary" class="summary" hidden></div>
+
+    <section id="selectionBar" class="panel selection-bar" hidden>
+      <div>已选 <strong id="selectedCount">0</strong> 个商品<span class="hint">可跨页勾选，最多一次抓取 20 个</span></div>
+      <div class="selection-actions">
+        <button type="button" id="fetchDetailsBtn" class="btn-primary" disabled>抓取选中详情并生成汇总页</button>
+        <button type="button" id="clearSelectionBtn" class="btn-ghost" disabled>清空选择</button>
+      </div>
+    </section>
+
+    <section class="panel table-panel">
+      <div id="stateBox" class="loading"><span class="spinner"></span>正在查询…</div>
+      <div id="tableWrap" class="table-scroll" hidden>
+        <table>
+          <thead>
+            <tr>
+              <th class="check-col"><input type="checkbox" id="checkAll" title="全选本页" /></th>
+              <th class="rank">排名</th>
+              <th>商品信息</th>
+              <th>价格</th>
+              <th>周期销量</th>
+              <th>销售额估算</th>
+              <th>佣金比例</th>
+              <th>渠道销量（直播 / 视频 / 商品卡）</th>
+              <th>关联达人 / 视频</th>
+              <th>链接</th>
+            </tr>
+          </thead>
+          <tbody id="tbody"></tbody>
+        </table>
+      </div>
+      <div id="pager" class="pager" hidden>
+        <button type="button" id="prevBtn" class="btn-ghost">上一页</button>
+        <span id="pageInfo"></span>
+        <button type="button" id="nextBtn" class="btn-ghost">下一页</button>
+      </div>
+    </section>
+
+    <section id="detailSection" class="panel detail-section" hidden>
+      <div class="detail-head">
+        <div>
+          <h2 id="detailTitle">商品详情汇总对比</h2>
+          <p id="detailSub"></p>
+        </div>
+        <div class="detail-actions">
+          <button type="button" id="exportDetailCsvBtn" class="btn-ghost">导出详情 CSV</button>
+          <button type="button" id="downloadDetailHtmlBtn" class="btn-ghost">下载汇总 HTML</button>
+          <button type="button" id="closeDetailBtn" class="btn-ghost">收起</button>
+        </div>
+      </div>
+      <div class="detail-body">
+        <div id="detailCards" class="detail-cards"></div>
+        <div id="detailTableWrap" class="table-scroll detail-table-panel" hidden>
+          <table>
+            <thead>
+              <tr>
+                <th>商品信息</th>
+                <th>价格</th>
+                <th>昨日销量</th>
+                <th>近30日销量</th>
+                <th>近30日销售额</th>
+                <th>历史总销量</th>
+                <th>佣金比例</th>
+                <th>小店 / 评分</th>
+                <th>类目</th>
+                <th>产品参数</th>
+                <th>评价预览</th>
+                <th>抖音详情图</th>
+                <th>上架时间</th>
+                <th>好评率</th>
+                <th>关联达人 / 视频</th>
+                <th>链接</th>
+              </tr>
+            </thead>
+            <tbody id="detailTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <footer class="note">
+      数据来源：蝉妈妈商品搜索与商品详情接口。销量、销售额为蝉妈妈提供的预估区间，仅供参考；
+      勾选商品后可一键抓取详情页信息并生成对比汇总页，支持导出详情 CSV 和下载独立汇总 HTML。
+      抖音商品详情页只展示产品参数和少量精选评价预览，完整评价及差评筛选需在抖音 APP 内查看。
+      当前登录账号为普通会员时，价格字段会显示「会员可见」，且仅支持「昨天」范围（近 7 天/近 30 天需要会员权限）。
+      登录态保存在本机 <code>~/.ecom_agent/chanmama-session.json</code>，过期后需重新运行
+      <code>deploy/chanmama_login.py</code>。
+    </footer>
+  </div>
+
+  <script>
+    const state = {
+      page: 1,
+      totalPages: 0,
+      items: [],
+      lastQuery: null,
+      loading: false,
+      selected: new Map(),
+      details: [],
+      detailLoading: false,
+      detailState: null,
+    };
+    const $ = (id) => document.getElementById(id);
+    const esc = (value) =>
+      String(value ?? "").replace(/[&<>"']/g, (ch) => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+      })[ch]);
+    const safeUrl = (value) => (/^https?:\/\//i.test(String(value || "")) ? String(value) : "#");
+
+    function showNotice(message, isError = false) {
+      const box = $("notice");
+      if (!message) {
+        box.className = "notice";
+        box.textContent = "";
+        return;
+      }
+      box.className = "notice show" + (isError ? " error" : "");
+      box.textContent = message;
+    }
+
+    function setLoading(loading) {
+      state.loading = loading;
+      $("searchBtn").disabled = loading;
+      $("prevBtn").disabled = loading || state.page <= 1;
+      $("nextBtn").disabled = loading || state.page >= state.totalPages;
+      $("exportBtn").disabled = loading || !state.items.length;
+    }
+
+    function setStateBox(html) {
+      const box = $("stateBox");
+      if (!html) {
+        box.hidden = true;
+        box.innerHTML = "";
+        return;
+      }
+      box.hidden = false;
+      box.innerHTML = html;
+    }
+
+    function renderRows() {
+      const tbody = $("tbody");
+      tbody.innerHTML = state.items.map((item) => {
+        const rankClass = item.rank <= 3 ? "rank top" : "rank";
+        const priceClass = item.price_masked ? "price masked" : "price";
+        const metaParts = [item.shop_name, item.category].filter((x) => x && x !== "--");
+        const image = item.image
+          ? `<img class="thumb" src="${esc(safeUrl(item.image))}" alt="" referrerpolicy="no-referrer" loading="lazy" onerror="this.style.visibility='hidden'" />`
+          : `<span class="thumb"></span>`;
+        const pid = item.promotion_id || "";
+        const checked = pid && state.selected.has(pid) ? "checked" : "";
+        const detailLink = item.detail_url
+          ? `<a class="link-btn" href="${esc(safeUrl(item.detail_url))}" target="_blank" rel="noopener noreferrer">蝉妈妈详情</a>`
+          : "";
+        return `
+          <tr>
+            <td class="check-col"><input type="checkbox" class="row-check" data-id="${esc(pid)}" ${checked} ${pid ? "" : "disabled"} /></td>
+            <td class="${rankClass}">${esc(item.rank)}</td>
+            <td>
+              <div class="product">
+                ${image}
+                <div class="product-info">
+                  <a class="product-title" href="${esc(safeUrl(item.detail_url || item.url))}" target="_blank" rel="noopener noreferrer">${esc(item.title || "--")}</a>
+                  <div class="product-meta">${esc(metaParts.join(" · ")) || "--"}</div>
+                </div>
+              </div>
+            </td>
+            <td><span class="${priceClass}">${esc(item.price_text)}</span></td>
+            <td>
+              <div class="sales-main">${esc(item.period_sales_text)}</div>
+              <div class="sales-sub">总销量 ${esc(item.total_sales_text)}</div>
+            </td>
+            <td>
+              <div class="sales-main">${esc(item.sales_amount_text)}</div>
+            </td>
+            <td>${esc(item.commission_rate)}</td>
+            <td class="channel">
+              <div><span>直播：</span>${esc(item.live_sales_text)}</div>
+              <div><span>视频：</span>${esc(item.video_sales_text)}</div>
+              <div><span>商品卡：</span>${esc(item.card_sales_text)}</div>
+            </td>
+            <td class="channel">
+              <div><span>达人：</span>${esc(item.author_count)}</div>
+              <div><span>视频：</span>${esc(item.video_count)}</div>
+            </td>
+            <td class="links-cell">
+              ${detailLink}
+              <a class="link-btn secondary" href="${esc(safeUrl(item.douyin_url || item.url))}" target="_blank" rel="noopener noreferrer">抖音商品</a>
+            </td>
+          </tr>`;
+      }).join("");
+      updateSelectionUI();
+    }
+
+    function renderSummary(data) {
+      const sortLabels = {
+        sales_desc: "销量最高",
+        sales_asc: "销量最低",
+        price_asc: "价格从低到高",
+        price_desc: "价格从高到低",
+      };
+      const summary = $("summary");
+      summary.hidden = false;
+      summary.innerHTML = `
+        <span>关键词：<strong>${esc(data.keyword)}</strong></span>
+        <span class="tag">${esc(sortLabels[data.sort] || data.sort)}</span>
+        <span><strong>${esc(data.day_type_label)}</strong></span>
+        <span>共 <strong>${esc(data.total)}</strong> 条结果</span>
+        <span>第 <strong>${esc(data.page)}</strong> / ${esc(data.total_pages || 1)} 页</span>
+        <span>本页 <strong>${esc(data.count)}</strong> 条</span>
+      `;
+    }
+
+    function buildQuery(page) {
+      const params = new URLSearchParams({
+        keyword: $("keyword").value.trim(),
+        sort: $("sort").value,
+        day_type: $("dayType").value,
+        page: String(page),
+        size: $("size").value,
+      });
+      return params.toString();
+    }
+
+    async function load(page = 1) {
+      const keyword = $("keyword").value.trim();
+      if (!keyword) {
+        showNotice("请输入要搜索的关键词", true);
+        return;
+      }
+      state.page = page;
+      setLoading(true);
+      showNotice("");
+      setStateBox(`<span class="spinner"></span>正在查询「${esc(keyword)}」…`);
+      $("tableWrap").hidden = true;
+      $("pager").hidden = true;
+
+      try {
+        const query = buildQuery(page);
+        const resp = await fetch(`/api/search?${query}`);
+        let data = null;
+        try {
+          data = await resp.json();
+        } catch {
+          data = null;
+        }
+        if (!resp.ok || !data || data.ok === false) {
+          const message = data?.message || `请求失败（HTTP ${resp.status}）`;
+          throw new Error(message);
+        }
+        state.lastQuery = { keyword, sort: $("sort").value, dayType: $("dayType").value, size: $("size").value };
+        state.items = data.items || [];
+        state.totalPages = data.total_pages || 1;
+        state.page = data.page || page;
+        renderSummary(data);
+        if (data.price_masked) {
+          showNotice("当前登录的蝉妈妈账号为普通会员，平台隐藏了价格字段（表格中显示为「会员可见」）；销量、销售额估算区间可正常查看。");
+        } else {
+          showNotice("");
+        }
+        if (!state.items.length) {
+          setStateBox("没有找到相关商品，换个关键词或调整筛选条件试试。");
+        } else {
+          renderRows();
+          setStateBox("");
+          $("tableWrap").hidden = false;
+          $("pager").hidden = false;
+          $("pageInfo").textContent = `第 ${state.page} / ${state.totalPages} 页 · 共 ${data.total} 条`;
+        }
+      } catch (err) {
+        state.items = [];
+        state.totalPages = 0;
+        $("summary").hidden = true;
+        $("selectionBar").hidden = true;
+        setStateBox("");
+        showNotice(err.message || String(err), true);
+      } finally {
+        setLoading(false);
+        updateSelectionUI();
+        if (state.items.length) {
+          $("prevBtn").disabled = state.page <= 1;
+          $("nextBtn").disabled = state.page >= state.totalPages;
+          $("exportBtn").disabled = false;
+        }
+      }
+    }
+
+    function exportCsv() {
+      if (!state.items.length) return;
+      const headers = ["排名", "标题", "价格", "周期销量", "销售额估算", "总销量", "佣金比例", "直播销量", "视频销量", "商品卡销量", "关联达人数", "关联视频数", "店铺", "类目", "链接"];
+      const lines = [headers.join(",")];
+      for (const item of state.items) {
+        const row = [
+          item.rank, item.title, item.price_text, item.period_sales_text,
+          item.sales_amount_text, item.total_sales_text, item.commission_rate,
+          item.live_sales_text, item.video_sales_text, item.card_sales_text,
+          item.author_count, item.video_count, item.shop_name, item.category, item.url,
+        ].map((value) => `"${String(value ?? "").replace(/"/g, '""')}"`);
+        lines.push(row.join(","));
+      }
+      const blob = new Blob(["\ufeff" + lines.join("\r\n")], { type: "text/csv;charset=utf-8" });
+      const query = state.lastQuery || { keyword: "result" };
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `chanmama_${query.keyword}_${query.sort || ""}_p${state.page}.csv`;
+      a.click();
+      URL.revokeObjectURL(a.href);
+    }
+
+    function updateSelectionUI() {
+      const count = state.selected.size;
+      $("selectedCount").textContent = String(count);
+      $("fetchDetailsBtn").disabled = state.detailLoading || count === 0;
+      $("fetchDetailsBtn").textContent = state.detailLoading ? "正在抓取详情…" : "抓取选中详情并生成汇总页";
+      $("clearSelectionBtn").disabled = state.detailLoading || count === 0;
+      const pageIds = state.items.map((item) => item.promotion_id).filter(Boolean);
+      const checkedInPage = pageIds.filter((id) => state.selected.has(id)).length;
+      const checkAll = $("checkAll");
+      checkAll.disabled = !pageIds.length;
+      checkAll.checked = pageIds.length > 0 && checkedInPage === pageIds.length;
+      checkAll.indeterminate = checkedInPage > 0 && checkedInPage < pageIds.length;
+      $("selectionBar").hidden = !state.items.length && count === 0;
+    }
+
+    function detailGalleryHtml(d) {
+      const dy = d.douyin || {};
+      const source = dy.douyin_gallery_images && dy.douyin_gallery_images.length
+        ? dy.douyin_gallery_images
+        : (d.images || []);
+      const images = source.filter(Boolean);
+      const main = images[0] || d.cover || "";
+      if (!main) {
+        return `<div class="detail-gallery"><div class="gallery-main" style="display:flex;align-items:center;justify-content:center;color:#94a3b8">暂无图片</div></div>`;
+      }
+      const thumbs = images.slice(0, 6).map((url) =>
+        `<a href="${esc(safeUrl(url))}" target="_blank" rel="noopener noreferrer"><img src="${esc(safeUrl(url))}" alt="" referrerpolicy="no-referrer" loading="lazy" /></a>`
+      ).join("");
+      return `
+        <div class="detail-gallery">
+          <a href="${esc(safeUrl(main))}" target="_blank" rel="noopener noreferrer">
+            <img class="gallery-main" src="${esc(safeUrl(main))}" alt="" referrerpolicy="no-referrer" onerror="this.style.visibility='hidden'" />
+          </a>
+          <div class="gallery-thumbs">${thumbs}</div>
+        </div>`;
+    }
+
+    function douyinBlockHtml(d) {
+      const dy = d.douyin || {};
+      const hasParams = Array.isArray(dy.douyin_params) && dy.douyin_params.length > 0;
+      if (!dy || (!dy.douyin_title && !dy.error && !hasParams && !dy.douyin_comment_count)) return "";
+      if (dy.error) {
+        return `
+          <div class="douyin-block">
+            <div class="douyin-block-title"><span>抖音商品详情</span></div>
+            <div class="douyin-intro" style="color:#b45309">抓取失败：${esc(dy.error)}</div>
+          </div>`;
+      }
+      const params = Array.isArray(dy.douyin_params) ? dy.douyin_params : [];
+      const paramsHtml = `
+        <div class="param-card">
+          <div class="param-card-title">产品参数</div>
+          ${params.length
+            ? `<div class="param-rows">${params.map((item) =>
+                `<div class="param-row"><span class="param-key">${esc(item.key || "")}</span><span class="param-val">${esc(item.value || "--")}</span></div>`
+              ).join("")}</div>`
+            : `<div class="dy-count" style="padding:8px 10px">该商品详情页未展示产品参数</div>`}
+        </div>`;
+
+      const images = (dy.douyin_detail_images || []).filter(Boolean);
+      const shown = images.slice(0, 12);
+      const strip = shown.length
+        ? `<div class="douyin-block-title"><span>抖音详情图（${images.length} 张）</span><span class="dy-count">展示前 ${shown.length} 张</span></div>
+           <div class="douyin-strip">${shown.map((url) =>
+             `<a href="${esc(safeUrl(url))}" target="_blank" rel="noopener noreferrer"><img src="${esc(safeUrl(url))}" alt="" referrerpolicy="no-referrer" loading="lazy" /></a>`
+           ).join("")}</div>`
+        : `<div class="dy-count">抖音详情页没有可抓取的详情图</div>`;
+
+      const previews = Array.isArray(dy.douyin_comment_preview)
+        ? dy.douyin_comment_preview
+        : (dy.douyin_comments || []).map((content) => ({ name: "用户", content }));
+      const totalComments = Number(dy.douyin_comment_count || previews.length || 0);
+      const commentBlock = totalComments > 0
+        ? `<div class="douyin-comments">
+             <div class="douyin-block-title"><span>评价预览</span><span class="dy-count">共 ${totalComments} 条评价 · 页面仅展示 ${previews.length} 条精选</span></div>
+             ${previews.slice(0, 3).map((comment) =>
+               `<div class="comment-item"><span class="who">${esc(comment.name || "用户")}：</span>${esc(comment.content || "")}</div>`
+             ).join("")}
+             <div class="dy-count">完整评价和差评筛选需在抖音APP内查看</div>
+           </div>`
+        : "";
+
+      return `
+        <div class="douyin-block">
+          <div class="douyin-block-title">
+            <span>抖音商品详情</span>
+            <span class="dy-count">${esc(dy.douyin_price_text || "需抖音APP查看")}</span>
+          </div>
+          ${paramsHtml}
+          ${strip}
+          ${commentBlock}
+        </div>`;
+    }
+
+    function detailCardHtml(d) {
+      if (d.error) {
+        return `
+          <article class="detail-card">
+            <div class="detail-error">
+              <strong>${esc(d.title || d.promotion_id || "商品")}</strong><br />
+              抓取失败：${esc(d.error)}
+              ${d.detail_url ? `<br /><a class="link-btn" href="${esc(safeUrl(d.detail_url))}" target="_blank" rel="noopener noreferrer">打开蝉妈妈详情</a>` : ""}
+            </div>
+          </article>`;
+      }
+      const stats = [
+        ["昨日销量", d.yesterday_sales_text],
+        ["近30日销量", d.month_volume_text],
+        ["近30日销售额", d.month_amount_text],
+        ["历史总销量", d.total_volume_text],
+        ["佣金比例", d.commission_rate],
+        ["好评率", d.good_ratio_text],
+        ["小店评分", d.shop_rating],
+        ["上架时间", d.first_available],
+        ["评价数", d.comment_count ?? 0],
+        ["关联达人 / 视频", `${d.related_author ?? 0} / ${d.related_aweme ?? 0}`],
+      ].map(([key, value]) => `<div class="detail-stat"><span class="k">${esc(key)}</span><span class="v">${esc(value ?? "--")}</span></div>`).join("");
+      const priceClass = d.price_masked ? "detail-price masked" : "detail-price";
+      const detailHref = safeUrl(d.detail_url || d.url);
+      return `
+        <article class="detail-card">
+          ${detailGalleryHtml(d)}
+          <div class="detail-card-content">
+            <a class="detail-card-title" href="${esc(detailHref)}" target="_blank" rel="noopener noreferrer">${esc(d.title || "（无标题）")}</a>
+            <div class="detail-card-sub">${esc(d.shop_name || "--")}${d.category && d.category !== "--" ? " · " + esc(d.category) : ""}</div>
+            <div class="${priceClass}">${esc(d.price_text || "--")}</div>
+            <div class="detail-stats">${stats}</div>
+            <div class="detail-card-sub">服务保障：${esc(d.services_text || "--")}</div>
+            ${douyinBlockHtml(d)}
+            <div class="detail-links">
+              ${d.detail_url ? `<a class="link-btn" href="${esc(safeUrl(d.detail_url))}" target="_blank" rel="noopener noreferrer">蝉妈妈详情</a>` : ""}
+              ${(d.douyin_url || d.url) ? `<a class="link-btn secondary" href="${esc(safeUrl(d.douyin_url || d.url))}" target="_blank" rel="noopener noreferrer">抖音商品</a>` : ""}
+            </div>
+          </div>
+        </article>`;
+    }
+
+    function detailTableRowsHtml(details) {
+      return details.map((d) => {
+        if (d.error) {
+          return `<tr><td colspan="16" class="detail-error">${esc(d.title || d.promotion_id)}：${esc(d.error)}</td></tr>`;
+        }
+        const dy = d.douyin || {};
+        const dyGallery = (dy.douyin_gallery_images || []).filter(Boolean);
+        const tableCover = dyGallery[0] || d.cover;
+        const thumb = tableCover
+          ? `<img class="mini-thumb" src="${esc(safeUrl(tableCover))}" alt="" referrerpolicy="no-referrer" loading="lazy" />`
+          : "";
+        const href = safeUrl(d.detail_url || d.url);
+        const dyParams = dy.error
+          ? `抓取失败：${dy.error}`
+          : (dy.douyin_params_text || "--");
+        const previews = Array.isArray(dy.douyin_comment_preview) ? dy.douyin_comment_preview : [];
+        const totalComments = Number(dy.douyin_comment_count || previews.length || 0);
+        const firstPreview = previews[0] && previews[0].content ? previews[0].content : "";
+        const dyPreview = totalComments
+          ? `共 ${totalComments} 条${firstPreview ? "：" + firstPreview.slice(0, 36) : ""}`
+          : "--";
+        const dyImages = (dy.douyin_detail_images || []).filter(Boolean);
+        const dyThumbHtml = dyImages.length
+          ? `<div class="dy-thumbs">${dyImages.slice(0, 3).map((url) =>
+              `<a href="${esc(safeUrl(url))}" target="_blank" rel="noopener noreferrer"><img src="${esc(safeUrl(url))}" alt="" referrerpolicy="no-referrer" loading="lazy" /></a>`
+            ).join("")}</div><div class="dy-count">共 ${dyImages.length} 张</div>`
+          : `<span class="dy-count">--</span>`;
+        return `
+          <tr>
+            <td>
+              <div class="product">
+                ${thumb}
+                <div class="product-info">
+                  <a class="product-title" href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(d.title || "--")}</a>
+                  <div class="product-meta">${esc(d.shop_name || "--")}</div>
+                </div>
+              </div>
+            </td>
+            <td><span class="price${d.price_masked ? " masked" : ""}">${esc(d.price_text || "--")}</span></td>
+            <td>${esc(d.yesterday_sales_text || "--")}</td>
+            <td>${esc(d.month_volume_text || "--")}</td>
+            <td>${esc(d.month_amount_text || "--")}</td>
+            <td>${esc(d.total_volume_text || "--")}</td>
+            <td>${esc(d.commission_rate || "--")}</td>
+            <td>${esc(d.shop_name || "--")}<div class="product-meta">评分 ${esc(d.shop_rating || "--")}</div></td>
+            <td>${esc(d.category || "--")}</td>
+            <td class="dy-intro-cell">${esc(dyParams)}</td>
+            <td class="dy-intro-cell">${esc(dyPreview)}</td>
+            <td>${dyThumbHtml}</td>
+            <td>${esc(d.first_available || "--")}</td>
+            <td>${esc(d.good_ratio_text || "--")}</td>
+            <td>${esc(d.related_author ?? 0)} / ${esc(d.related_aweme ?? 0)}</td>
+            <td><a class="link-btn" href="${esc(href)}" target="_blank" rel="noopener noreferrer">详情</a></td>
+          </tr>`;
+      }).join("");
+    }
+
+    function renderDetailSection() {
+      const details = state.details || [];
+      const success = details.filter((item) => !item.error).length;
+      const failed = details.length - success;
+      $("detailTitle").textContent = `商品详情汇总对比（共 ${details.length} 件）`;
+      $("detailSub").textContent = `成功 ${success} 件 · 失败 ${failed} 件 · 抓取时间 ${new Date().toLocaleString()}`;
+      $("detailCards").innerHTML = details.map(detailCardHtml).join("");
+      $("detailTableBody").innerHTML = detailTableRowsHtml(details);
+      $("detailTableWrap").hidden = !details.length;
+      $("exportDetailCsvBtn").disabled = !details.length;
+      $("downloadDetailHtmlBtn").disabled = !details.length;
+    }
+
+    async function fetchSelectedDetails() {
+      if (state.detailLoading || !state.selected.size) return;
+      if (state.selected.size > 20) {
+        showNotice("一次最多抓取 20 个商品详情，请减少勾选数量", true);
+        return;
+      }
+      state.detailLoading = true;
+      showNotice("");
+      updateSelectionUI();
+      try {
+        const selectedItems = Array.from(state.selected.values()).map((item) => ({
+          promotion_id: item.promotion_id,
+          product_id: item.product_id || null,
+          rank: item.rank || null,
+          title: item.title || null,
+          price: item.price ?? null,
+          price_text: item.price_text || null,
+          period_sales_text: item.period_sales_text || null,
+          commission_rate: item.commission_rate || null,
+          shop_name: item.shop_name || null,
+          category: item.category || null,
+          url: item.url || null,
+        }));
+        const resp = await fetch("/api/products/details", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ items: selectedItems }),
+        });
+        const data = await resp.json().catch(() => null);
+        if (!resp.ok || !data || data.ok === false) {
+          throw new Error(data?.message || `抓取详情失败（HTTP ${resp.status}）`);
+        }
+        state.details = data.items || [];
+        state.detailState = {
+          success: data.success_count || 0,
+          failed: data.failed_count || 0,
+          query: {
+            keyword: $("keyword").value.trim(),
+            sort: $("sort").value,
+            dayType: $("dayType").value,
+          },
+        };
+        renderDetailSection();
+        $("detailSection").hidden = false;
+        $("detailSection").scrollIntoView({ behavior: "smooth", block: "start" });
+      } catch (err) {
+        showNotice(err.message || String(err), true);
+      } finally {
+        state.detailLoading = false;
+        updateSelectionUI();
+      }
+    }
+
+    function downloadFile(filename, content, mime) {
+      const blob = new Blob([content], { type: mime });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    }
+
+    function exportDetailCsv() {
+      if (!state.details.length) return;
+      const headers = [
+        "排名", "商品ID", "promotion_id", "标题", "价格", "昨日销量", "近30日销量",
+        "近30日销售额", "历史总销量", "佣金比例", "小店", "小店评分", "类目", "品牌",
+        "上架时间", "好评率", "评价数", "关联达人数", "关联视频数", "服务保障",
+        "抖音商品链接", "蝉妈妈详情链接", "封面图", "全部图片",
+        "抖音价格", "抖音产品参数", "抖音评价总数", "抖音精选评价预览",
+        "抖音详情图数量", "抖音详情图链接", "抖音相册图链接", "抖音错误", "错误",
+      ];
+      const lines = [headers.join(",")];
+      for (const d of state.details) {
+        const dy = d.douyin || {};
+        const previews = (dy.douyin_comment_preview || []).map((item) => `${item.name || "用户"}：${item.content || ""}`).join(" | ");
+        const row = [
+          d.rank ?? "", d.product_id || "", d.promotion_id || "", d.title || "", d.price_text || "",
+          d.yesterday_sales_text || "", d.month_volume_text || "", d.month_amount_text || "",
+          d.total_volume_text || "", d.commission_rate || "", d.shop_name || "", d.shop_rating || "",
+          d.category || "", d.brand || "", d.first_available || "", d.good_ratio_text || "",
+          d.comment_count ?? "", d.related_author ?? "", d.related_aweme ?? "", d.services_text || "",
+          d.douyin_url || d.url || "", d.detail_url || "", d.cover || "", (d.images || []).join(" | "),
+          dy.douyin_price_text || "", dy.douyin_params_text || "", dy.douyin_comment_count ?? "", previews,
+          (dy.douyin_detail_images || []).length, (dy.douyin_detail_images || []).join(" | "),
+          (dy.douyin_gallery_images || []).join(" | "), dy.error || "", d.error || "",
+        ].map((value) => `"${String(value ?? "").replace(/"/g, '""')}"`);
+        lines.push(row.join(","));
+      }
+      const query = state.detailState?.query || {};
+      downloadFile(
+        `chanmama_details_${query.keyword || "result"}_${Date.now()}.csv`,
+        "\ufeff" + lines.join("\r\n"),
+        "text/csv;charset=utf-8"
+      );
+    }
+
+    function buildDetailHtml() {
+      const details = state.details || [];
+      const success = details.filter((item) => !item.error).length;
+      const failed = details.length - success;
+      const query = state.detailState?.query || {};
+      const cards = details.map(detailCardHtml).join("");
+      const rows = detailTableRowsHtml(details);
+      return `<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>商品详情对比汇总 - ${esc(query.keyword || "")}</title>
+<style>
+body{margin:0;background:#f5f6fa;color:#334155;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;font-size:14px;line-height:1.55}
+.wrap{max-width:1360px;margin:0 auto;padding:24px 18px 40px}
+h1{margin:0 0 6px;font-size:22px;color:#111827}h2{margin:22px 0 10px;font-size:17px;color:#111827}
+.sub{color:#64748b;font-size:13px;margin-bottom:16px}
+.detail-cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:14px}
+.detail-card{border:1px solid #e5e7eb;border-radius:12px;overflow:hidden;background:#fff;display:flex;flex-direction:column}
+.detail-gallery{background:#f8fafc;padding:10px}.gallery-main{display:block;width:100%;height:190px;object-fit:contain;border-radius:8px;background:#fff;border:1px solid #eef2f7}
+.gallery-thumbs{display:flex;gap:6px;margin-top:8px;overflow-x:auto}.gallery-thumbs a{flex:0 0 48px;height:48px;border:1px solid #e5e7eb;border-radius:6px;overflow:hidden;background:#fff}.gallery-thumbs img{width:100%;height:100%;object-fit:cover;display:block}
+.detail-card-content{padding:12px 14px 14px;display:flex;flex-direction:column;gap:8px;flex:1}
+.detail-card-title{color:#111827;font-weight:700;text-decoration:none;font-size:14px;line-height:1.45}
+.detail-card-sub{color:#64748b;font-size:12px;line-height:1.5}
+.detail-price{font-size:18px;font-weight:800;color:#e85d3f}.detail-price.masked{font-size:13px;color:#b45309;font-weight:600}
+.detail-stats{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 10px}
+.detail-stat{background:#f8fafc;border-radius:8px;padding:6px 8px}.detail-stat .k{color:#64748b;font-size:11px;display:block}.detail-stat .v{color:#111827;font-weight:700;font-size:12.5px;display:block;word-break:break-word}
+.detail-links{display:flex;gap:12px;flex-wrap:wrap;margin-top:auto;padding-top:4px}
+.link-btn{color:#2563eb;text-decoration:none;font-weight:600;font-size:12.5px}.link-btn.secondary{color:#64748b;font-weight:500}
+.douyin-block{border-top:1px dashed #e5e7eb;padding-top:9px;margin-top:3px;display:flex;flex-direction:column;gap:7px}
+.douyin-block-title{display:flex;justify-content:space-between;gap:8px;align-items:center;font-size:12px;font-weight:700;color:#111827}
+.douyin-intro{font-size:12px;color:#334155;line-height:1.65;background:#f8fafc;border-radius:8px;padding:7px 9px;word-break:break-word}
+.douyin-strip{display:flex;gap:6px;overflow-x:auto;padding-bottom:2px}.douyin-strip a{flex:0 0 62px;height:62px;border:1px solid #e5e7eb;border-radius:6px;overflow:hidden;background:#fff}.douyin-strip img{width:100%;height:100%;object-fit:cover;display:block}
+.dy-intro-cell{min-width:220px;max-width:300px;font-size:12px;color:#334155;line-height:1.6;word-break:break-word}
+.dy-thumbs{display:flex;gap:4px;align-items:center;flex-wrap:wrap;max-width:190px}.dy-thumbs img{width:36px;height:36px;object-fit:cover;border-radius:4px;border:1px solid #e5e7eb;background:#fff}.dy-count{color:#64748b;font-size:11.5px;margin-top:3px}
+.param-card{border:1px solid #e5e7eb;border-radius:10px;overflow:hidden;background:#fff}
+.param-card-title{padding:8px 10px;font-size:13px;font-weight:700;color:#111827;background:#f8fafc;border-bottom:1px solid #eef2f7}
+.param-rows{padding:2px 10px 6px}
+.param-row{display:flex;gap:10px;padding:7px 0;border-bottom:1px dashed #eef2f7;font-size:12.5px;line-height:1.55}.param-row:last-child{border-bottom:none}
+.param-key{color:#64748b;flex:0 0 78px}.param-val{color:#111827;flex:1;min-width:0;word-break:break-word}
+.douyin-comments{display:flex;flex-direction:column;gap:6px}
+.comment-item{background:#f8fafc;border-radius:8px;padding:7px 9px;font-size:12px;color:#334155;line-height:1.55;word-break:break-word}
+.comment-item .who{color:#64748b;margin-right:4px}
+.detail-error{padding:18px 14px;color:#991b1b;background:#fef2f2;font-size:13px}
+.table-scroll{overflow-x:auto;background:#fff;border:1px solid #e5e7eb;border-radius:12px}
+table{width:100%;border-collapse:collapse;min-width:1720px}
+th{padding:10px;text-align:left;font-size:12px;color:#475569;background:#f8fafc;border-bottom:1px solid #e5e7eb;white-space:nowrap}
+td{padding:10px;border-bottom:1px solid #f1f5f9;vertical-align:middle}
+.product{display:flex;gap:10px;align-items:flex-start;min-width:280px;max-width:440px}.mini-thumb{width:46px;height:46px;object-fit:cover;border-radius:6px;border:1px solid #e5e7eb;background:#fff;flex-shrink:0}
+.product-title{color:#111827;font-weight:600;text-decoration:none}.product-meta{color:#64748b;font-size:12px;margin-top:3px}
+.price{font-weight:700;white-space:nowrap}.price.masked{color:#b45309;font-weight:600;font-size:12.5px}
+</style></head>
+<body><div class="wrap">
+<h1>商品详情对比汇总（共 ${details.length} 件）</h1>
+<div class="sub">关键词：${esc(query.keyword || "--")} · 成功 ${success} 件 · 失败 ${failed} 件 · 抓取时间 ${esc(new Date().toLocaleString())}</div>
+<div class="detail-cards">${cards}</div>
+<h2>对比明细</h2>
+<div class="table-scroll"><table>
+<thead><tr><th>商品信息</th><th>价格</th><th>昨日销量</th><th>近30日销量</th><th>近30日销售额</th><th>历史总销量</th><th>佣金比例</th><th>小店 / 评分</th><th>类目</th><th>产品参数</th><th>评价预览</th><th>抖音详情图</th><th>上架时间</th><th>好评率</th><th>关联达人 / 视频</th><th>链接</th></tr></thead>
+<tbody>${rows}</tbody></table></div>
+</div></body></html>`;
+    }
+
+    function downloadDetailHtml() {
+      if (!state.details.length) return;
+      const query = state.detailState?.query || {};
+      downloadFile(
+        `chanmama_details_${query.keyword || "result"}_${Date.now()}.html`,
+        buildDetailHtml(),
+        "text/html;charset=utf-8"
+      );
+    }
+
+    $("tbody").addEventListener("change", (event) => {
+      const checkbox = event.target.closest(".row-check");
+      if (!checkbox) return;
+      const id = checkbox.dataset.id;
+      const item = state.items.find((row) => row.promotion_id === id);
+      if (!item) return;
+      if (checkbox.checked) state.selected.set(id, item);
+      else state.selected.delete(id);
+      updateSelectionUI();
+    });
+    $("checkAll").addEventListener("change", (event) => {
+      for (const item of state.items) {
+        if (!item.promotion_id) continue;
+        if (event.target.checked) state.selected.set(item.promotion_id, item);
+        else state.selected.delete(item.promotion_id);
+      }
+      renderRows();
+      updateSelectionUI();
+    });
+    $("clearSelectionBtn").addEventListener("click", () => {
+      state.selected.clear();
+      renderRows();
+      updateSelectionUI();
+    });
+    $("fetchDetailsBtn").addEventListener("click", fetchSelectedDetails);
+    $("closeDetailBtn").addEventListener("click", () => {
+      $("detailSection").hidden = true;
+    });
+    $("exportDetailCsvBtn").addEventListener("click", exportDetailCsv);
+    $("downloadDetailHtmlBtn").addEventListener("click", downloadDetailHtml);
+
+    $("searchForm").addEventListener("submit", (event) => {
+      event.preventDefault();
+      if (!state.loading) load(1);
+    });
+    $("prevBtn").addEventListener("click", () => {
+      if (!state.loading && state.page > 1) load(state.page - 1);
+    });
+    $("nextBtn").addEventListener("click", () => {
+      if (!state.loading && state.page < state.totalPages) load(state.page + 1);
+    });
+    $("exportBtn").addEventListener("click", exportCsv);
+
+    load(1);
+  </script>
+</body>
+</html>

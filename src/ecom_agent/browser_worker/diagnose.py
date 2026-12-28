@@ -272,6 +272,7 @@ async def diagnose_stuck(page: Page, action: str, error: Exception) -> dict[str,
         except PlaywrightError:
             pass
     stamp = time.strftime("%Y%m%d-%H%M%S")
+    millis = int(time.time() * 1000) % 1000
     safe_action = "".join(
         char if char.isalnum() or char in "-_." else "_" for char in action
     )
@@ -281,10 +282,11 @@ async def diagnose_stuck(page: Page, action: str, error: Exception) -> dict[str,
         image_bytes = await page.screenshot(type="png", full_page=False)
         target_dir = Path("artifacts") / "stuck"
         target_dir.mkdir(parents=True, exist_ok=True)
-        target = target_dir / f"{stamp}-{safe_action}.png"
-        target.write_bytes(image_bytes)
-        screenshot_path = str(target.resolve())
-    except PlaywrightError:
+        target = target_dir / f"{stamp}-{millis:03d}-{safe_action}.png"
+        if image_bytes:
+            target.write_bytes(image_bytes)
+            screenshot_path = str(target.resolve())
+    except Exception:  # noqa: BLE001 - 截图/写盘失败降级为 DOM 摘要
         image_bytes = None
 
     screenshot_text: str | None = None

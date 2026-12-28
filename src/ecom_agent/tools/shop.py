@@ -1,4 +1,4 @@
-from typing import Any
+from typing import Any, Literal
 
 from langchain_core.tools import tool
 from pydantic import BaseModel, Field
@@ -271,6 +271,22 @@ class AftersaleDetailInput(BaseModel):
     after_sale_id: str = Field(description="平台售后编号（纯数字，可从售后列表获取）")
 
 
+class AftersaleApproveRefundInput(BaseModel):
+    shop_id: str = Field(
+        default=DEFAULT_SHOP_ID, description="店铺 ID，可省略，默认当前店铺"
+    )
+    after_sale_id: str = Field(description="平台售后编号（纯数字，可从售后列表获取）")
+    hint: str | None = Field(
+        default=None, description="给人工确认弹窗的动态提示"
+    )
+    field_hints: dict[str, str] | None = Field(
+        default=None, description="按字段给出的动态要求，会显示在确认弹窗对应字段说明中"
+    )
+    confirm: bool = Field(
+        default=False, description="明确确认同意该售后单退款时必须为 true"
+    )
+
+
 class CouponListInput(BaseModel):
     shop_id: str = Field(
         default=DEFAULT_SHOP_ID, description="店铺 ID，可省略，默认当前店铺"
@@ -290,12 +306,124 @@ class ShopActionInput(BaseModel):
     )
 
 
+class ImConversationsInput(BaseModel):
+    shop_id: str = Field(
+        default=DEFAULT_SHOP_ID, description="店铺 ID，可省略，默认当前店铺"
+    )
+    scope: str = Field(
+        default="当前会话",
+        description="会话范围：当前会话（默认） / 最近联系",
+    )
+    go_online: bool = Field(
+        default=False,
+        description="是否在离线时自动点击「立即上线」切换为在线，默认 false 只查询",
+    )
+
+
+class ImMessagesInput(BaseModel):
+    shop_id: str = Field(
+        default=DEFAULT_SHOP_ID, description="店铺 ID，可省略，默认当前店铺"
+    )
+    buyer: str | None = Field(
+        default=None,
+        description="买家昵称（如 用户6636261840708），省略时读取第一个会话",
+    )
+    scope: str = Field(
+        default="当前会话",
+        description="会话范围：当前会话（默认） / 最近联系；当前会话找不到买家时会自动尝试最近联系",
+    )
+    limit: int = Field(
+        default=50, ge=1, le=200, description="最多返回最近多少条消息，默认 50 条"
+    )
+
+
+class ImSendMessageInput(BaseModel):
+    shop_id: str = Field(
+        default=DEFAULT_SHOP_ID, description="店铺 ID，可省略，默认当前店铺"
+    )
+    buyer: str = Field(description="要回复的买家昵称，必须与飞鸽会话列表一致")
+    message: str = Field(description="要发送给买家的消息内容，最多 800 字")
+    hint: str | None = Field(
+        default=None, description="给人工确认弹窗的动态提示"
+    )
+    field_hints: dict[str, str] | None = Field(
+        default=None, description="按字段给出的动态要求，会显示在确认弹窗对应字段说明中"
+    )
+    confirm: bool = Field(
+        default=False, description="明确确认向该买家发送这条消息时必须为 true"
+    )
+
+
 class OrderPendingShipInput(BaseModel):
     shop_id: str = Field(
         default=DEFAULT_SHOP_ID, description="店铺 ID，可省略，默认当前店铺"
     )
     max_pages: int = Field(
         default=50, ge=1, le=200, description="最多读取页数，默认 50 页"
+    )
+
+
+class ImKnowledgeDocUploadInput(BaseModel):
+    shop_id: str = Field(
+        default=DEFAULT_SHOP_ID, description="店铺 ID，可省略，默认当前店铺"
+    )
+    file_path: str = Field(
+        min_length=1,
+        description=(
+            "Worker 电脑上要上传的文档绝对路径，例如 "
+            "C:\\Users\\30331\\Desktop\\扳手_商品知识问答.xlsx；"
+            "支持 .doc/.docx/.xlsx/.pdf/.ppt/.pptx/.txt/.md，最大 10MB"
+        ),
+    )
+    scope: Literal["all", "product"] = Field(
+        default="product",
+        description="关联商品范围：all=不限商品；product=指定商品（需同时传 product_id）",
+    )
+    product_id: str | None = Field(
+        default=None,
+        max_length=25,
+        description="scope=product 时必填，纯数字抖店商品 ID，例如 3861867836339257408",
+    )
+    hint: str | None = Field(
+        default=None, description="给人工确认弹窗的动态提示"
+    )
+    field_hints: dict[str, str] | None = Field(
+        default=None, description="按字段给出的动态要求，会显示在确认弹窗对应字段说明中"
+    )
+    confirm: bool = Field(
+        default=False,
+        description="明确确认向飞鸽知识库上传该文档时必须为 true",
+    )
+
+
+class ImProductPropertyAddInput(BaseModel):
+    shop_id: str = Field(
+        default=DEFAULT_SHOP_ID, description="店铺 ID，可省略，默认当前店铺"
+    )
+    product_id: str = Field(
+        min_length=5,
+        max_length=25,
+        description="抖店商品 ID（纯数字），例如 3861867836339257408",
+    )
+    property_key: str = Field(
+        min_length=1,
+        max_length=20,
+        description="通用属性名称，最多 20 个字符，例如「长度多长」",
+    )
+    property_value: str = Field(
+        min_length=1,
+        max_length=500,
+        description="通用属性值，最多 500 个字符，例如「13cm」",
+    )
+    hint: str | None = Field(
+        default=None, description="给人工确认弹窗的动态提示"
+    )
+    field_hints: dict[str, str] | None = Field(
+        default=None, description="按字段给出的动态要求，会显示在确认弹窗对应字段说明中"
+    )
+    confirm: bool = Field(
+        default=False,
+        description="明确确认向该商品知识库写入这条通用属性时必须为 true",
     )
 
 
@@ -645,6 +773,25 @@ async def aftersale_detail(
     )
 
 
+@tool("aftersale_approve_refund", args_schema=AftersaleApproveRefundInput)
+async def aftersale_approve_refund(
+    after_sale_id: str,
+    confirm: bool = False,
+    hint: str | None = None,
+    field_hints: dict[str, str] | None = None,
+    shop_id: str = DEFAULT_SHOP_ID,
+) -> dict[str, Any]:
+    """同意售后单退款（高风险写操作，必须 confirm=true）：打开售后详情点「直接退款」并确认，然后回读售后列表状态核对。仅适用于待商家审核且带「直接退款」按钮的售后单；返回 status（completed/unverified）、verified、after_sale_status、available_actions、toasts、url、message。会先触发人工确认弹窗。"""
+    return await run_action(
+        shop_id=shop_id,
+        action="aftersale.approve_refund",
+        payload={
+            "after_sale_id": after_sale_id,
+            "confirm": confirm,
+        },
+    )
+
+
 @tool("coupon_list", args_schema=CouponListInput)
 async def coupon_list(
     category: str | None = None,
@@ -666,6 +813,102 @@ async def alliance_status(shop_id: str = DEFAULT_SHOP_ID) -> dict[str, Any]:
         shop_id=shop_id,
         action="alliance.status",
         payload={},
+    )
+
+
+@tool("im_conversations", args_schema=ImConversationsInput)
+async def im_conversations(
+    scope: str = "当前会话",
+    go_online: bool = False,
+    shop_id: str = DEFAULT_SHOP_ID,
+) -> dict[str, Any]:
+    """查询飞鸽客服工作台会话列表（只读）：返回在线状态、当前会话或最近联系会话数量及每个会话的买家昵称、最近时间、最后一条消息预览。scope 支持 当前会话 / 最近联系；go_online=true 时离线会自动点击立即上线。"""
+    return await run_action(
+        shop_id=shop_id,
+        action="im.conversations",
+        payload={"scope": scope, "go_online": go_online},
+    )
+
+
+@tool("im_messages", args_schema=ImMessagesInput)
+async def im_messages(
+    buyer: str | None = None,
+    scope: str = "当前会话",
+    limit: int = 50,
+    shop_id: str = DEFAULT_SHOP_ID,
+) -> dict[str, Any]:
+    """读取飞鸽客服与某个买家的聊天记录（只读）：返回在线状态、买家昵称、消息总数和最近消息列表（sender: buyer/seller/seller_card/system，text、time、read、raw_text 等）。buyer 为买家昵称；省略时读取第一个会话；当前会话找不到买家时会尝试最近联系。"""
+    return await run_action(
+        shop_id=shop_id,
+        action="im.messages",
+        payload={"buyer": buyer, "scope": scope, "limit": limit},
+    )
+
+
+@tool("im_send_message", args_schema=ImSendMessageInput)
+async def im_send_message(
+    buyer: str,
+    message: str,
+    confirm: bool = False,
+    hint: str | None = None,
+    field_hints: dict[str, str] | None = None,
+    shop_id: str = DEFAULT_SHOP_ID,
+) -> dict[str, Any]:
+    """向飞鸽客服指定买家会话发送一条回复消息（高风险写操作，必须 confirm=true）：在消息输入框填写内容并点击发 送，等待聊天记录确认。buyer 必须是飞鸽会话列表里的买家昵称，message 最多 800 字；会先触发人工确认弹窗，由用户核对买家昵称和消息内容。返回 status（completed/unverified）、verified、buyer、content、online、before_count、after_count、recent_messages、message。"""
+    return await run_action(
+        shop_id=shop_id,
+        action="im.send_message",
+        payload={
+            "buyer": buyer,
+            "message": message,
+            "confirm": confirm,
+        },
+    )
+
+
+@tool("im_product_property_add", args_schema=ImProductPropertyAddInput)
+async def im_product_property_add(
+    product_id: str,
+    property_key: str,
+    property_value: str,
+    confirm: bool = False,
+    hint: str | None = None,
+    field_hints: dict[str, str] | None = None,
+    shop_id: str = DEFAULT_SHOP_ID,
+) -> dict[str, Any]:
+    """给飞鸽智能客服「商品知识 → 自定义信息 → 通用属性」添加一条自定义属性（高风险写操作，必须 confirm=true，会先触发人工确认弹窗）。例如为商品 3861867836339257408 添加属性名称「长度多长」、属性值「13cm」，之后买家咨询长度相关问题时智能客服知识库即可匹配到该属性回答。入参：product_id 纯数字抖店商品 ID；property_key 属性名称最多 20 字；property_value 属性值最多 500 字。流程：打开飞鸽知识库 → 按商品 ID 保存通用属性 → 回读通用属性列表确认。返回 platform、status（completed 成功确认 / unverified 未确认）、verified、product_id、property_key、property_value、properties（该商品当前全部通用属性 key/value）、url、message。"""
+    return await run_action(
+        shop_id=shop_id,
+        action="im.product_property_add",
+        payload={
+            "product_id": product_id,
+            "property_key": property_key,
+            "property_value": property_value,
+            "confirm": confirm,
+        },
+    )
+
+
+@tool("im_knowledge_doc_upload", args_schema=ImKnowledgeDocUploadInput)
+async def im_knowledge_doc_upload(
+    file_path: str,
+    scope: str = "product",
+    product_id: str | None = None,
+    confirm: bool = False,
+    hint: str | None = None,
+    field_hints: dict[str, str] | None = None,
+    shop_id: str = DEFAULT_SHOP_ID,
+) -> dict[str, Any]:
+    """向飞鸽智能客服知识库「文档管理」上传问答/商品知识文档（高风险写操作，必须 confirm=true，会先触发人工确认弹窗）。支持关联范围：scope=all 不限商品；scope=product 指定商品（必须同时传 product_id）。入参 file_path 为 Worker 电脑上的文档绝对路径（支持 .doc/.docx/.xlsx/.pdf/.ppt/.pptx/.txt/.md，最大 10MB）。流程：打开飞鸽文档管理 → 上传文档 → 选择文件 → 选择关联商品（指定商品时按商品 ID 搜索勾选）→ 点击下一步 → 等待页面显示「正在解析中」。返回 platform、status、verified、scope、product_id、file_name、state_text、url、message。注意：解析完成后需人工在「文档管理」查看解析结果并手动采纳才生效；飞鸽不允许同名文档，同名时返回错误提示需先删除旧文档。"""
+    return await run_action(
+        shop_id=shop_id,
+        action="im.knowledge_doc_upload",
+        payload={
+            "file_path": file_path,
+            "scope": scope,
+            "product_id": product_id,
+            "confirm": confirm,
+        },
     )
 
 

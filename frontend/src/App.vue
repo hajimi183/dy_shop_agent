@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { NButton, NConfigProvider, NInput } from "naive-ui";
 import MarkdownIt from "markdown-it";
 import {
@@ -20,6 +20,7 @@ import {
   Server,
   ShoppingBag,
   Sparkles,
+  Square,
   TriangleAlert,
   Truck,
   Wrench,
@@ -27,6 +28,7 @@ import {
 } from "lucide-vue-next";
 
 import InterruptWizard from "./components/InterruptWizard.vue";
+import QrLoginCard from "./components/QrLoginCard.vue";
 import {
   createThread,
   DEFAULT_BASE_URL,
@@ -34,6 +36,7 @@ import {
   searchAssistants,
   streamRun,
 } from "./api.js";
+import { extractLoginQrInfo } from "./qr.js";
 
 const md = new MarkdownIt({ html: false, linkify: true, breaks: true });
 
@@ -129,6 +132,7 @@ const turnSummary = ref([]);
 const processOverrides = ref({});
 const chatEl = ref(null);
 const composerEl = ref(null);
+let activeRunController = null;
 
 const selectedAssistant = computed(
   () =>
@@ -206,6 +210,34 @@ const turns = computed(() => {
   }
   return result;
 });
+
+// 仅从最新一轮对话中提取登录二维码地址：主 Agent 可能通过 task 子 Agent 调用 shop_login，
+// 工具名不一定是 shop_login，因此从工具返回和最终回复中统一识别二维码链接
+const qrUrl = computed(() => {
+  const list = turns.value;
+  const turn = list[list.length - 1];
+  if (!turn) return "";
+  let current = "";
+  for (const step of turn.steps) {
+    if (step.kind !== "tool" || step.result == null) continue;
+    const info = extractLoginQrInfo(step.result);
+    if (info.qrUrl) current = info.qrUrl;
+  }
+  for (const reply of turn.replies) {
+    const info = extractLoginQrInfo(reply.content);
+    if (info.qrUrl) current = info.qrUrl;
+  }
+  return current;
+});
+
+const dismissedQrUrl = ref("");
+const visibleQrUrl = computed(() =>
+  qrUrl.value && qrUrl.value !== dismissedQrUrl.value ? qrUrl.value : "",
+);
+
+function dismissQr() {
+  dismissedQrUrl.value = qrUrl.value;
+}
 
 function extractText(msg) {
   const content = msg?.content;
@@ -478,6 +510,7 @@ function newThread() {
   pendingInterrupt.value = null;
   runId.value = "";
   errorText.value = "";
+  dismissedQrUrl.value = "";
   statusText.value = "已新建会话";
 }
 
@@ -538,70 +571,84 @@ async function runStream(extraBody) {
   }
   pendingInterrupt.value = null;
   let seenInterrupt = null;
-
-  await streamRun(apiBaseUrl.value, threadId.value, body, {
-    onEvent: ({ event, data }) => {
-      if (event === "metadata" && data && typeof data === "object") {
-        if (data.run_id) runId.value = data.run_id;
-        statusText.value = "运行中…";
-        return;
-      }
-      if (event === "error") {
-        const detail =
-          data?.message || (typeof data === "string" ? data : prettyText(data));
-        errorText.value = `运行出错：${detail}`;
-        return;
-      }
-      const interrupt = findInterrupt(data);
-      if (interrupt && !seenInterrupt) seenInterrupt = interrupt;
-
-      if (
-        event === "values" &&
-        data &&
-        typeof data === "object" &&
-        Array.isArray(data.messages)
-      ) {
-        messages.value = data.messages;
-        if (Array.isArray(data.turn_summary)) {
-          turnSummary.value = data.turn_summary;
-        }
-        return;
-      }
-      if (event === "updates") {
-        const hint = describeUpdate(data);
-        if (hint) statusText.value = hint;
-      }
-    },
-  });
+  const controller = new AbortController();
+  activeRunController?.abort();
+  activeRunController = controller;
 
   try {
-    const state = await getThreadState(apiBaseUrl.value, threadId.value);
-    if (state?.values?.messages) {
-      messages.value = state.values.messages;
+    await streamRun(apiBaseUrl.value, threadId.value, body, {
+      signal: controller.signal,
+      onEvent: ({ event, data }) => {
+        if (event === "metadata" && data && typeof data === "object") {
+          if (data.run_id) runId.value = data.run_id;
+          statusText.value = "运行中…";
+          return;
+        }
+        if (event === "error") {
+          const detail =
+            data?.message || (typeof data === "string" ? data : prettyText(data));
+          errorText.value = `运行出错：${detail}`;
+          return;
+        }
+        const interrupt = findInterrupt(data);
+        if (interrupt && !seenInterrupt) seenInterrupt = interrupt;
+
+        if (
+          event === "values" &&
+          data &&
+          typeof data === "object" &&
+          Array.isArray(data.messages)
+        ) {
+          messages.value = data.messages;
+          if (Array.isArray(data.turn_summary)) {
+            turnSummary.value = data.turn_summary;
+          }
+          return;
+        }
+        if (event === "updates") {
+          const hint = describeUpdate(data);
+          if (hint) statusText.value = hint;
+        }
+      },
+    });
+
+    try {
+      const state = await getThreadState(apiBaseUrl.value, threadId.value);
+      if (state?.values?.messages) {
+        messages.value = state.values.messages;
+      }
+      if (Array.isArray(state?.values?.turn_summary)) {
+        turnSummary.value = state.values.turn_summary;
+      }
+      const interrupts = Array.isArray(state?.interrupts)
+        ? state.interrupts
+        : [];
+      if (interrupts.length) {
+        pendingInterrupt.value = interrupts[0];
+        statusText.value = "等待人工确认";
+      } else if (seenInterrupt) {
+        pendingInterrupt.value = seenInterrupt;
+        statusText.value = "等待人工确认";
+      } else {
+        statusText.value = "已完成";
+      }
+    } catch {
+      if (seenInterrupt) {
+        pendingInterrupt.value = seenInterrupt;
+        statusText.value = "等待人工确认";
+      } else {
+        statusText.value = "已完成";
+      }
     }
-    if (Array.isArray(state?.values?.turn_summary)) {
-      turnSummary.value = state.values.turn_summary;
-    }
-    const interrupts = Array.isArray(state?.interrupts)
-      ? state.interrupts
-      : [];
-    if (interrupts.length) {
-      pendingInterrupt.value = interrupts[0];
-      statusText.value = "等待人工确认";
-    } else if (seenInterrupt) {
-      pendingInterrupt.value = seenInterrupt;
-      statusText.value = "等待人工确认";
-    } else {
-      statusText.value = "已完成";
-    }
-  } catch {
-    if (seenInterrupt) {
-      pendingInterrupt.value = seenInterrupt;
-      statusText.value = "等待人工确认";
-    } else {
-      statusText.value = "已完成";
-    }
+  } finally {
+    if (activeRunController === controller) activeRunController = null;
   }
+}
+
+function stopRun() {
+  if (!running.value) return;
+  activeRunController?.abort();
+  statusText.value = "正在停止…";
 }
 
 async function sendMessage(text) {
@@ -626,14 +673,19 @@ async function sendMessage(text) {
       input: { messages: [{ role: "human", content }] },
     });
   } catch (err) {
-    errorText.value = err.message || String(err);
-    statusText.value = "请求失败";
+    if (err?.name === "AbortError") {
+      statusText.value = "已停止";
+    } else {
+      errorText.value = err.message || String(err);
+      statusText.value = "请求失败";
+    }
   } finally {
     running.value = false;
   }
 }
 
 async function handleInterruptResolve(resumeValue) {
+  const previousInterrupt = pendingInterrupt.value;
   pendingInterrupt.value = null;
   if (running.value) return;
   running.value = true;
@@ -642,8 +694,13 @@ async function handleInterruptResolve(resumeValue) {
   try {
     await runStream({ command: { resume: resumeValue } });
   } catch (err) {
-    errorText.value = err.message || String(err);
-    statusText.value = "恢复失败";
+    if (err?.name === "AbortError") {
+      pendingInterrupt.value = previousInterrupt;
+      statusText.value = "已停止";
+    } else {
+      errorText.value = err.message || String(err);
+      statusText.value = "恢复失败";
+    }
   } finally {
     running.value = false;
   }
@@ -680,6 +737,10 @@ watch([messages, running, pendingInterrupt], scrollToBottom, { deep: true });
 
 onMounted(() => {
   loadAssistants();
+});
+
+onBeforeUnmount(() => {
+  activeRunController?.abort();
 });
 </script>
 
@@ -836,6 +897,12 @@ onMounted(() => {
             <X :size="14" />
           </button>
         </div>
+
+        <QrLoginCard
+          v-if="visibleQrUrl"
+          :url="visibleQrUrl"
+          @close="dismissQr"
+        />
 
         <div ref="chatEl" class="messages">
           <div class="messages-inner">
@@ -1107,12 +1174,13 @@ onMounted(() => {
                 <button
                   type="button"
                   class="send-btn"
-                  title="发送"
-                  aria-label="发送"
-                  :disabled="running || !draft.trim()"
-                  @click="sendMessage(draft)"
+                  :class="{ stopping: running }"
+                  :title="running ? '停止运行' : '发送'"
+                  :aria-label="running ? '停止运行' : '发送'"
+                  :disabled="!running && !draft.trim()"
+                  @click="running ? stopRun() : sendMessage(draft)"
                 >
-                  <Loader2 v-if="running" :size="18" class="spin" />
+                  <Square v-if="running" :size="16" fill="currentColor" />
                   <ArrowUp v-else :size="18" />
                 </button>
               </div>

@@ -1,5 +1,4 @@
 import asyncio
-import asyncio
 import re
 import tempfile
 import time
@@ -18,7 +17,7 @@ from playwright.async_api import (
 )
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from ecom_agent.browser_worker.session import BrowserSession
+from ecom_agent.browser_worker.session import BrowserSession, LoginRequired
 from ecom_agent.browser_worker.settings import WorkerSettings
 
 DELIVERY_MODE_OPTIONS = ("现货", "预售", "现货预售混合")
@@ -202,8 +201,14 @@ class BrowserActions:
             "order.ship": self.order_ship,
             "aftersale.list": self.aftersale_list,
             "aftersale.detail": self.aftersale_detail,
+            "aftersale.approve_refund": self.aftersale_approve_refund,
             "coupon.list": self.coupon_list,
             "alliance.status": self.alliance_status,
+            "im.conversations": self.im_conversations,
+            "im.messages": self.im_messages,
+            "im.send_message": self.im_send_message,
+            "im.product_property_add": self.im_product_property_add,
+            "im.knowledge_doc_upload": self.im_knowledge_doc_upload,
         }
         handler = handlers.get(action)
         if handler is None:
@@ -1257,6 +1262,8 @@ class BrowserActions:
         price_factory = lambda: page.locator(
             'input.ecom-g-input-number-input[placeholder="请输入"]'
         )
+        if data.price is None:
+            raise ActionError("缺少售价：price 必填")
         expected_price_text = self._format_number(data.price)
         await self._fill_stable(
             page, price_factory, expected_price_text, "售价输入框", timeout_s=10
@@ -3442,6 +3449,137 @@ class BrowserActions:
             "text": text[:10000],
         }
 
+    async def aftersale_approve_refund(
+        self, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        self._require_confirm(payload)
+        after_sale_id = str(payload.get("after_sale_id") or "").strip()
+        if not re.fullmatch(r"\d{5,}", after_sale_id):
+            raise ActionError("after_sale_id 必须是纯数字的平台售后编号")
+        page = await self.session.open(
+            f"{self.settings.aftersale_detail_url}"
+            f"?aftersale_id={after_sale_id}&source=aftersale_workbench_list"
+        )
+        await self.session.ensure_authenticated()
+        try:
+            await page.wait_for_function(
+                """() => {
+                    const text = (document.body && document.body.innerText) || '';
+                    return text.includes('售后编号')
+                        && (text.includes('售后信息') || text.includes('售后记录'));
+                }""",
+                timeout=15_000,
+            )
+        except PlaywrightTimeoutError:
+            raise ActionError(
+                f"售后详情页加载超时（售后编号 {after_sale_id}）"
+            ) from None
+        await page.wait_for_timeout(500)
+        text = await self._visible_page_text(page)
+        if after_sale_id not in text:
+            raise ActionError(
+                f"售后详情页未显示售后编号 {after_sale_id}，可能打开的不是目标售后单"
+            )
+        agree_button = page.locator('button[data-guide="refund_audit_agree"]')
+        if await agree_button.count() == 0 or not await agree_button.first.is_visible():
+            buttons = await page.evaluate(
+                """() => Array.from(document.querySelectorAll('button'))
+                    .filter(el => {
+                        const rect = el.getBoundingClientRect();
+                        return rect.width > 0 && rect.height > 0;
+                    })
+                    .map(el => ((el.innerText || '').replace(/\\s+/g, ' ').trim()))
+                    .filter(Boolean)"""
+            )
+            raise ActionError(
+                "当前售后单没有可用的「直接退款」按钮，可能已处理或不在待商家审核状态；"
+                f"页面可见按钮：{'、'.join(buttons)}"
+            )
+        await agree_button.first.click()
+        try:
+            await page.wait_for_function(
+                """() => {
+                    const text = (document.body && document.body.innerText) || '';
+                    return text.includes('同意退款')
+                        && text.includes('请确认是否同意退款');
+                }""",
+                timeout=6_000,
+            )
+        except PlaywrightTimeoutError:
+            raise ActionError("点击「直接退款」后未出现同意退款确认弹窗") from None
+        await page.wait_for_timeout(300)
+        confirm_button = page.locator(
+            ".aurora-modal-confirm-btns button.aurora-btn-primary"
+        )
+        if await confirm_button.count() == 0:
+            confirm_button = page.locator(
+                ".aurora-modal-confirm-btns button"
+            ).filter(has_text=re.compile(r"^\s*确认\s*$"))
+        if await confirm_button.count() == 0:
+            raise ActionError("未找到同意退款确认弹窗的「确认」按钮")
+        await confirm_button.first.click()
+        await page.wait_for_timeout(1_200)
+        try:
+            toast_texts = await page.evaluate(
+                """() => Array.from(document.querySelectorAll(
+                        '.ecom-g-message, .ecom-g-notification, [role=alert]'
+                    ))
+                    .map(el => ((el.innerText || '').replace(/\\s+/g, ' ').trim()))
+                    .filter(Boolean)"""
+            )
+        except PlaywrightError:
+            toast_texts = []
+        list_page = await self.session.open(self.settings.aftersale_list_url)
+        await self.session.ensure_authenticated()
+        try:
+            await list_page.wait_for_function(
+                """() => document.querySelectorAll('.item-y3c2IR').length > 0
+                    || /共\\s*\\d+\\s*条售后单|暂无数据/.test(
+                        (document.body && document.body.innerText) || '')""",
+                timeout=15_000,
+            )
+        except PlaywrightTimeoutError:
+            pass
+        await list_page.wait_for_timeout(800)
+        await self._wait_order_list_settled(list_page)
+        items = await self._read_aftersale_page(list_page)
+        target = next(
+            (
+                item
+                for item in items
+                if item.get("after_sale_id") == after_sale_id
+            ),
+            None,
+        )
+        status_text = ""
+        actions: list[str] = []
+        if target:
+            products = target.get("products") or []
+            if products:
+                status_text = str(products[0].get("after_sale_status") or "")
+                actions = list(products[0].get("available_actions") or [])
+            else:
+                status_text = str(target.get("after_sale_status") or "")
+                actions = list(target.get("available_actions") or [])
+        verified = bool(target) and (
+            "待商家处理" not in status_text and "待商家审核" not in status_text
+        )
+        return {
+            "platform": "douyin_shop",
+            "after_sale_id": after_sale_id,
+            "status": "completed" if verified else "unverified",
+            "verified": verified,
+            "after_sale_status": status_text,
+            "available_actions": actions,
+            "toasts": toast_texts[:5],
+            "url": list_page.url,
+            "message": (
+                f"已点击直接退款，回读售后状态：{status_text}"
+                if verified
+                else "已点击直接退款，但回读售后列表仍未确认状态变化，请人工核对"
+            ),
+        }
+
     @staticmethod
     def _normalize_aftersale_status(status: str) -> str:
         text = status.strip()
@@ -3883,6 +4021,771 @@ class BrowserActions:
             "text": text[:5000],
             "message": message,
         }
+
+    async def im_conversations(self, payload: dict[str, Any]) -> dict[str, Any]:
+        scope = str(payload.get("scope") or "当前会话").strip()
+        if scope not in {"当前会话", "最近联系"}:
+            raise ActionError("scope 仅支持：当前会话、最近联系")
+        go_online = bool(payload.get("go_online", False))
+        page = await self._open_im_workspace()
+        if go_online:
+            await self._ensure_im_online(page)
+        online = await self._im_is_online(page)
+        await self._select_im_scope(page, scope)
+        conversations = await self._read_im_conversations(page)
+        message = (
+            f"{scope}共 {len(conversations)} 个会话"
+            if conversations
+            else f"{scope}暂无会话"
+        )
+        return {
+            "url": page.url,
+            "online": online,
+            "scope": scope,
+            "count": len(conversations),
+            "conversations": conversations,
+            "message": message,
+        }
+
+    async def im_messages(self, payload: dict[str, Any]) -> dict[str, Any]:
+        scope = str(payload.get("scope") or "当前会话").strip()
+        if scope not in {"当前会话", "最近联系"}:
+            raise ActionError("scope 仅支持：当前会话、最近联系")
+        buyer = payload.get("buyer")
+        if buyer is not None and not isinstance(buyer, str):
+            raise ActionError("buyer 必须是买家昵称字符串")
+        buyer = buyer.strip() if isinstance(buyer, str) else ""
+        limit = payload.get("limit", 50)
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ActionError("limit 必须是正整数")
+        limit = min(limit, 200)
+        page = await self._open_im_workspace()
+        online = await self._im_is_online(page)
+        await self._select_im_scope(page, scope)
+        conversations = await self._read_im_conversations(page)
+        if buyer and not self._match_im_conversations(conversations, buyer):
+            if scope == "当前会话":
+                await self._select_im_scope(page, "最近联系")
+                recent = await self._read_im_conversations(page)
+                if self._match_im_conversations(recent, buyer):
+                    scope = "最近联系"
+                    conversations = recent
+        if not conversations:
+            return {
+                "url": page.url,
+                "online": online,
+                "scope": scope,
+                "buyer": buyer or None,
+                "message_count": 0,
+                "total_count": 0,
+                "messages": [],
+                "message": f"{scope}暂无会话",
+            }
+        selected = await self._click_im_conversation(page, buyer, conversations)
+        await page.wait_for_timeout(500)
+        messages = await self._read_im_messages(page)
+        total_count = len(messages)
+        if len(messages) > limit:
+            messages = messages[-limit:]
+        return {
+            "url": page.url,
+            "online": online,
+            "scope": scope,
+            "buyer": selected,
+            "message_count": len(messages),
+            "total_count": total_count,
+            "messages": messages,
+            "message": f"共读取 {len(messages)} 条消息",
+        }
+
+    async def im_send_message(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._require_confirm(payload)
+        buyer = payload.get("buyer")
+        if not isinstance(buyer, str) or not buyer.strip():
+            raise ActionError("buyer 必填，请填写要回复的买家昵称")
+        buyer = buyer.strip()
+        content = payload.get("message")
+        if not isinstance(content, str) or not content.strip():
+            raise ActionError("message 必填，不能为空")
+        content = content.strip()
+        if len(content) > 800:
+            raise ActionError("message 最多 800 个字符（飞鸽输入框限制 0/800）")
+        page = await self._open_im_workspace()
+        online = await self._ensure_im_online(page)
+        if not online:
+            raise ActionError("飞鸽客服当前处于离线状态，无法发送消息")
+        await self._select_im_scope(page, "当前会话")
+        conversations = await self._read_im_conversations(page)
+        scope = "当前会话"
+        if not self._match_im_conversations(conversations, buyer):
+            await self._select_im_scope(page, "最近联系")
+            recent = await self._read_im_conversations(page)
+            if self._match_im_conversations(recent, buyer):
+                scope = "最近联系"
+                conversations = recent
+        if not conversations:
+            raise ActionError(f"{scope}暂无会话，无法给“{buyer}”发送消息")
+        selected = await self._click_im_conversation(page, buyer, conversations)
+        before_messages = await self._read_im_messages(page)
+        before_count = len(before_messages)
+        textarea = await self._visible_single(
+            page.locator('[data-qa-id="qa-send-message-textarea"]'),
+            "飞鸽消息输入框",
+        )
+        await textarea.click()
+        await textarea.fill(content)
+        await page.wait_for_timeout(250)
+        if await textarea.input_value() != content:
+            raise ActionError("飞鸽消息输入框写入后内容不一致，已取消发送")
+        send_button = await self._visible_single(
+            page.locator('[data-qa-id="qa-send-message-button"]'),
+            "飞鸽发送按钮",
+        )
+        await send_button.click()
+        verified = False
+        after_messages: list[dict[str, Any]] = before_messages
+        for _ in range(12):
+            await page.wait_for_timeout(500)
+            after_messages = await self._read_im_messages(page)
+            matched = [
+                item
+                for item in after_messages
+                if item.get("sender") == "seller"
+                and str(item.get("text") or "").strip() == content
+            ]
+            if matched:
+                verified = True
+                break
+            new_rows = after_messages[before_count:]
+            if any(
+                item.get("sender") == "seller" and content in str(item.get("text") or "")
+                for item in new_rows
+            ):
+                verified = True
+                break
+        status = "completed" if verified else "unverified"
+        return {
+            "platform": "feige",
+            "status": status,
+            "verified": verified,
+            "buyer": selected,
+            "scope": scope,
+            "content": content,
+            "online": online,
+            "before_count": before_count,
+            "after_count": len(after_messages),
+            "recent_messages": after_messages[-5:],
+            "url": page.url,
+            "message": (
+                "消息已发送并在聊天记录中确认"
+                if verified
+                else "已点击发送，但未在聊天记录中确认到该消息，请人工核对"
+            ),
+        }
+
+    async def im_product_property_add(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._require_confirm(payload)
+        raw_product_id = payload.get("product_id")
+        product_id = str(raw_product_id).strip() if raw_product_id is not None else ""
+        if not re.fullmatch(r"\d{5,25}", product_id):
+            raise ActionError(
+                "product_id 必须是纯数字的抖店商品 ID，例如 3861867836339257408"
+            )
+        raw_key = payload.get("property_key")
+        property_key = raw_key.strip() if isinstance(raw_key, str) else ""
+        if not property_key:
+            raise ActionError("property_key 必填，请填写通用属性名称，例如 长度多长")
+        if len(property_key) > 20:
+            raise ActionError("property_key 最多 20 个字符（飞鸽通用属性名称限制 0/20）")
+        raw_value = payload.get("property_value")
+        property_value = raw_value.strip() if isinstance(raw_value, str) else ""
+        if not property_value:
+            raise ActionError("property_value 必填，请填写通用属性值，例如 13cm")
+        if len(property_value) > 500:
+            raise ActionError(
+                "property_value 最多 500 个字符（飞鸽通用属性值限制 0/500）"
+            )
+
+        page = await self._open_im_knowledge_base()
+        edit = await page.evaluate(
+            """async ({ productId, propertyKey, propertyValue }) => {
+                const url = 'https://pigeon.jinritemai.com/backstage/knowledge_lib/property/edit'
+                    + '?biz_type=4&PIGEON_BIZ_TYPE=2';
+                const resp = await fetch(url, {
+                    method: 'POST',
+                    credentials: 'include',
+                    headers: { 'content-type': 'application/json' },
+                    body: JSON.stringify({
+                        keyType: 1,
+                        action: 4,
+                        productId,
+                        propertyKey,
+                        content: propertyValue,
+                    }),
+                });
+                const text = await resp.text();
+                let data = null;
+                try { data = JSON.parse(text); } catch (e) {}
+                return { status: resp.status, data, text: text.slice(0, 500) };
+            }""",
+            {
+                "productId": product_id,
+                "propertyKey": property_key,
+                "propertyValue": property_value,
+            },
+        )
+        data = edit.get("data")
+        if not isinstance(data, dict):
+            raise ActionError(
+                f"飞鸽通用属性保存接口返回异常（HTTP {edit.get('status')}）：{edit.get('text')}"
+            )
+        if data.get("code") != 0:
+            detail = data.get("msg") or data.get("statusMsg") or ""
+            raise ActionError(
+                f"飞鸽通用属性保存失败：code={data.get('code')} {detail}".strip()
+            )
+
+        properties = await self._read_product_properties(page, product_id)
+        verified = any(
+            item.get("property_key") == property_key
+            and item.get("property_value") == property_value
+            for item in properties
+        )
+        return {
+            "platform": "feige",
+            "status": "completed" if verified else "unverified",
+            "verified": verified,
+            "product_id": product_id,
+            "property_key": property_key,
+            "property_value": property_value,
+            "properties": properties,
+            "url": page.url,
+            "message": (
+                f"已在商品 {product_id} 的通用属性中保存「{property_key}：{property_value}」并回读确认"
+                if verified
+                else f"保存接口已返回成功，但回读通用属性列表未确认到「{property_key}：{property_value}」，请人工核对"
+            ),
+        }
+
+    async def im_knowledge_doc_upload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._require_confirm(payload)
+        raw_path = payload.get("file_path")
+        file_path = raw_path.strip().strip('"') if isinstance(raw_path, str) else ""
+        if not file_path:
+            raise ActionError("file_path 必填，请填写 Worker 电脑上要上传的文档绝对路径")
+        path = Path(file_path)
+        if not path.is_file():
+            raise ActionError(f"文件不存在：{file_path}")
+        allowed_exts = {".doc", ".docx", ".xlsx", ".pdf", ".ppt", ".pptx", ".txt", ".md"}
+        if path.suffix.lower() not in allowed_exts:
+            raise ActionError(
+                f"不支持的文档格式：{path.suffix}；仅支持 {'/'.join(sorted(allowed_exts))}"
+            )
+        if path.stat().st_size > 10 * 1024 * 1024:
+            raise ActionError("文档超过 10MB 限制（飞鸽本地上传最大 10MB）")
+        scope = str(payload.get("scope") or "product").strip()
+        if scope not in {"all", "product"}:
+            raise ActionError("scope 仅支持 all（不限商品）或 product（指定商品）")
+        product_id = ""
+        if scope == "product":
+            raw_pid = payload.get("product_id")
+            product_id = str(raw_pid).strip() if raw_pid is not None else ""
+            if not re.fullmatch(r"\d{5,25}", product_id):
+                raise ActionError(
+                    "scope=product 时 product_id 必填，且必须是纯数字的抖店商品 ID"
+                )
+
+        page = await self._open_im_doc_management()
+        await self._dismiss_kb_popups(page)
+        upload_btn = page.get_by_role("button", name="上传文档")
+        if await upload_btn.count() == 0:
+            raise ActionError("未找到「上传文档」按钮，页面结构可能已变化")
+        await upload_btn.first.click()
+        await page.wait_for_timeout(1500)
+        await self._dismiss_kb_popups(page)
+
+        file_inputs = page.locator("input[type=file]")
+        if await file_inputs.count() == 0:
+            raise ActionError("未找到文件上传控件，页面结构可能已变化")
+        await file_inputs.first.set_input_files(str(path))
+        await page.wait_for_timeout(2000)
+        text = await self._kb_drawer_text(page)
+        if "已有同名文档" in text:
+            raise ActionError(
+                f"已存在同名文档《{path.name}》，飞鸽要求先删除旧文档后才能重新上传"
+            )
+        if path.name not in text and path.stem not in text:
+            raise ActionError(
+                f"设置上传文件后页面未显示文件名《{path.name}》，上传控件可能异常"
+            )
+
+        await self._click_kb_text(page, "不限商品" if scope == "all" else "指定商品")
+        await page.wait_for_timeout(600)
+        if scope == "product":
+            select_btn = page.get_by_role("button", name="选择商品")
+            if await select_btn.count() == 0:
+                raise ActionError("未找到「选择商品」按钮")
+            await select_btn.first.click()
+            await page.wait_for_timeout(2000)
+            search = page.locator('input[placeholder="输入商品名称/ID搜索"]')
+            if await search.count() == 0:
+                raise ActionError("未找到选择商品弹窗的搜索框")
+            await search.first.fill(product_id)
+            await page.wait_for_timeout(1800)
+            picked = await page.evaluate(
+                """(pid) => {
+                    const vis = (e) => {
+                        const r = e.getBoundingClientRect();
+                        const st = getComputedStyle(e);
+                        return st.display !== 'none' && st.visibility !== 'hidden'
+                            && r.width > 0 && r.height > 0;
+                    };
+                    const modals = [...document.querySelectorAll('.auxo-modal')].filter(vis);
+                    const modal = modals.length ? modals[modals.length - 1] : document;
+                    const cards = [...modal.querySelectorAll('*')].filter(
+                        e => (e.innerText || '').includes(pid)
+                            && e.getBoundingClientRect().width > 100
+                            && e.getBoundingClientRect().height > 30
+                            && e.getBoundingClientRect().height < 400
+                    );
+                    for (const card of cards) {
+                        const cb = card.querySelector('input[type=checkbox]');
+                        if (cb) {
+                            if (!cb.checked) cb.click();
+                            return true;
+                        }
+                    }
+                    return false;
+                }""",
+                product_id,
+            )
+            if not picked:
+                raise ActionError(
+                    f"在选择商品弹窗中未找到商品 ID {product_id}，请确认商品 ID 是否正确"
+                )
+            await page.wait_for_timeout(700)
+            confirm = page.get_by_role("button", name="确定")
+            if await confirm.count() == 0:
+                raise ActionError("未找到选择商品弹窗的「确定」按钮")
+            await confirm.last.click()
+            await page.wait_for_timeout(1500)
+            text = await self._kb_drawer_text(page)
+            if "已选商品(0)" in text or (
+                "已选商品" not in text and product_id not in text
+            ):
+                raise ActionError(
+                    f"选择商品后未确认已选商品包含 {product_id}，已停止上传"
+                )
+        else:
+            await page.wait_for_timeout(500)
+
+        next_btn = page.get_by_role("button", name="下一步")
+        if await next_btn.count() == 0:
+            raise ActionError("未找到上传文档弹窗的「下一步」按钮")
+        await next_btn.last.click()
+        state_text = ""
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            await page.wait_for_timeout(1000)
+            text = await self._kb_drawer_text(page)
+            if "正在解析中" in text:
+                state_text = next(
+                    (line.strip() for line in text.splitlines() if "正在解析中" in line),
+                    "正在解析中",
+                )
+                break
+            if any(
+                marker in text
+                for marker in ("上传失败", "解析失败", "网络异常", "请求失败")
+            ):
+                raise ActionError(f"上传文档失败：{text[-300:].strip()}")
+        if not state_text:
+            tail = (await self._kb_drawer_text(page))[-300:].strip()
+            raise ActionError(
+                f"点击下一步后 60 秒内未出现「正在解析中」，页面当前提示：{tail}"
+            )
+        return {
+            "platform": "feige",
+            "status": "completed",
+            "verified": True,
+            "scope": scope,
+            "product_id": product_id or None,
+            "file_name": path.name,
+            "state_text": state_text,
+            "url": page.url,
+            "message": (
+                f"文档《{path.name}》已上传（"
+                f"{'不限商品' if scope == 'all' else '指定商品 ' + product_id}），"
+                "页面显示正在解析中；解析完成后需要到「文档管理」查看解析结果并手动采纳才会生效"
+            ),
+        }
+
+    async def _open_im_doc_management(self) -> Page:
+        page = await self.session.open(self.settings.im_knowledge_doc_url)
+        parsed = urlparse(page.url)
+        hostname = parsed.hostname or ""
+        if "im.jinritemai.com" not in hostname or "login" in parsed.path.lower():
+            raise LoginRequired("请在 Worker 浏览器中完成飞鸽客服登录，然后重试")
+        body = page.locator("body")
+        text = await body.inner_text() if await body.count() else ""
+        if any(
+            marker in text
+            for marker in ("扫码登录", "登录已失效", "登录状态过期", "请重新登录")
+        ):
+            raise LoginRequired("请在 Worker 浏览器中完成飞鸽客服登录，然后重试")
+        try:
+            await page.wait_for_function(
+                """() => {
+                    const text = (document.body && document.body.innerText) || '';
+                    return text.includes('文档管理') && text.includes('上传文档');
+                }""",
+                timeout=45_000,
+            )
+        except PlaywrightTimeoutError:
+            raise ActionError("飞鸽文档管理页面加载超时") from None
+        await page.wait_for_timeout(1000)
+        return page
+
+    async def _dismiss_kb_popups(self, page: Page) -> None:
+        for label in ("知道了", "我知道了"):
+            button = page.get_by_text(label, exact=True)
+            for index in range(min(await button.count(), 3)):
+                try:
+                    if await button.nth(index).is_visible():
+                        await button.nth(index).click(timeout=1_500)
+                        await page.wait_for_timeout(300)
+                except (PlaywrightError, PlaywrightTimeoutError):
+                    pass
+
+    async def _kb_drawer_text(self, page: Page) -> str:
+        return await page.evaluate(
+            """() => {
+                const vis = (e) => {
+                    const r = e.getBoundingClientRect();
+                    const st = getComputedStyle(e);
+                    return st.display !== 'none' && st.visibility !== 'hidden'
+                        && r.width > 0 && r.height > 0;
+                };
+                const drawers = [...document.querySelectorAll('.auxo-drawer')].filter(vis);
+                const drawer = drawers.length ? drawers[drawers.length - 1] : null;
+                return drawer
+                    ? (drawer.innerText || '')
+                    : ((document.body && document.body.innerText) || '');
+            }"""
+        )
+
+    async def _click_kb_text(self, page: Page, label: str) -> None:
+        point = await page.evaluate(
+            """(label) => {
+                const vis = (e) => {
+                    const r = e.getBoundingClientRect();
+                    const st = getComputedStyle(e);
+                    return st.display !== 'none' && st.visibility !== 'hidden'
+                        && r.width > 0 && r.height > 0;
+                };
+                const drawers = [...document.querySelectorAll('.auxo-drawer')].filter(vis);
+                const scope = drawers.length ? drawers[drawers.length - 1] : document;
+                for (const el of scope.querySelectorAll('*')) {
+                    if (el.children.length === 0 && (el.textContent || '').trim() === label) {
+                        const r = el.getBoundingClientRect();
+                        return {
+                            x: Math.round(r.left + r.width / 2),
+                            y: Math.round(r.top + r.height / 2),
+                        };
+                    }
+                }
+                return null;
+            }""",
+            label,
+        )
+        if point is None:
+            raise ActionError(f"未找到「{label}」选项，页面结构可能已变化")
+        await page.mouse.click(point["x"], point["y"])
+
+    async def _read_product_properties(
+        self, page: Page, product_id: str
+    ) -> list[dict[str, Any]]:
+        result = await page.evaluate(
+            """async (productId) => {
+                const url = 'https://pigeon.jinritemai.com/backstage/knowledge_lib/property/property_list'
+                    + '?biz_type=4&PIGEON_BIZ_TYPE=2&productId=' + encodeURIComponent(productId)
+                    + '&tabName=2';
+                const resp = await fetch(url, { credentials: 'include' });
+                const text = await resp.text();
+                let data = null;
+                try { data = JSON.parse(text); } catch (e) {}
+                return { status: resp.status, data, text: text.slice(0, 500) };
+            }""",
+            product_id,
+        )
+        data = result.get("data")
+        if not isinstance(data, dict) or data.get("code") != 0:
+            raise ActionError(
+                f"读取商品通用属性列表失败（HTTP {result.get('status')}）：{result.get('text')}"
+            )
+        items = (data.get("data") or {}).get("propertyInfoList") or []
+        return [
+            {
+                "property_key": str(item.get("propertyKey") or ""),
+                "property_value": str(item.get("propertyValue") or ""),
+            }
+            for item in items
+            if item.get("keyType") == 1
+        ]
+
+    async def _open_im_knowledge_base(self) -> Page:
+        page = await self.session.open(self.settings.im_knowledge_base_url)
+        parsed = urlparse(page.url)
+        hostname = parsed.hostname or ""
+        if "im.jinritemai.com" not in hostname or "login" in parsed.path.lower():
+            raise LoginRequired("请在 Worker 浏览器中完成飞鸽客服登录，然后重试")
+        body = page.locator("body")
+        text = await body.inner_text() if await body.count() else ""
+        if any(
+            marker in text
+            for marker in ("扫码登录", "登录已失效", "登录状态过期", "请重新登录")
+        ):
+            raise LoginRequired("请在 Worker 浏览器中完成飞鸽客服登录，然后重试")
+        try:
+            await page.wait_for_function(
+                """() => {
+                    const text = (document.body && document.body.innerText) || '';
+                    return text.includes('知识库') && text.includes('商品知识')
+                        && text.includes('问答知识');
+                }""",
+                timeout=45_000,
+            )
+        except PlaywrightTimeoutError:
+            raise ActionError("飞鸽知识库页面加载超时") from None
+        await page.wait_for_timeout(800)
+        return page
+
+    async def _open_im_workspace(self) -> Page:
+        page = await self.session.open(self.settings.im_workspace_url)
+        parsed = urlparse(page.url)
+        hostname = parsed.hostname or ""
+        if "im.jinritemai.com" not in hostname or "login" in parsed.path.lower():
+            raise LoginRequired("请在 Worker 浏览器中完成飞鸽客服登录，然后重试")
+        body = page.locator("body")
+        text = await body.inner_text() if await body.count() else ""
+        if any(
+            marker in text
+            for marker in ("扫码登录", "登录已失效", "登录状态过期", "请重新登录")
+        ):
+            raise LoginRequired("请在 Worker 浏览器中完成飞鸽客服登录，然后重试")
+        try:
+            await page.wait_for_function(
+                """() => {
+                    const text = (document.body && document.body.innerText) || '';
+                    return text.includes('当前会话')
+                        && (text.includes('会话搜索')
+                            || text.includes('发 送')
+                            || text.includes('暂无会话中用户'));
+                }""",
+                timeout=15_000,
+            )
+        except PlaywrightTimeoutError:
+            raise ActionError("飞鸽客服工作台加载超时") from None
+        await page.wait_for_timeout(800)
+        await self._dismiss_im_overlays(page)
+        await page.wait_for_timeout(300)
+        return page
+
+    async def _dismiss_im_overlays(self, page: Page) -> None:
+        for _ in range(4):
+            clicked = False
+            for label in ("关闭弹窗", "跳过该步"):
+                button = page.locator("button:visible").filter(
+                    has_text=re.compile(rf"^\s*{label}\s*$")
+                )
+                if await button.count() > 0:
+                    try:
+                        await button.first.click(timeout=2_000)
+                        await page.wait_for_timeout(400)
+                        clicked = True
+                        break
+                    except (PlaywrightError, PlaywrightTimeoutError):
+                        pass
+            if not clicked:
+                break
+
+    async def _im_is_online(self, page: Page) -> bool:
+        return await page.evaluate(
+            """() => {
+                const compact = el => (el.innerText || '').replace(/\\s+/g, ' ').trim();
+                const buttons = Array.from(document.querySelectorAll('button'));
+                return !buttons.some(button => {
+                    const rect = button.getBoundingClientRect();
+                    return rect.width > 0 && rect.height > 0
+                        && compact(button) === '立即上线';
+                });
+            }"""
+        )
+
+    async def _ensure_im_online(self, page: Page) -> bool:
+        if await self._im_is_online(page):
+            return True
+        button = page.locator("button:visible").filter(
+            has_text=re.compile(r"^\s*立即上线\s*$")
+        )
+        if await button.count() > 0:
+            await button.first.click()
+            await page.wait_for_timeout(1_000)
+            await self._dismiss_im_overlays(page)
+        return await self._im_is_online(page)
+
+    async def _select_im_scope(self, page: Page, scope: str) -> None:
+        tab = await self._visible_single(
+            page.locator(".auxo-tabs-tab").filter(
+                has_text=re.compile(rf"^\s*{re.escape(scope)}(?:\(\d+\))?\s*$")
+            ),
+            f"飞鸽“{scope}”标签",
+        )
+        await tab.click()
+        await page.wait_for_timeout(700)
+
+    async def _read_im_conversations(self, page: Page) -> list[dict[str, Any]]:
+        raw = await page.evaluate(
+            """() => {
+                const compact = el => (el.innerText || '').replace(/\\s+/g, ' ').trim();
+                const items = Array.from(
+                    document.querySelectorAll('.Zp7bklkS6VsCDNXr8niG')
+                ).map(item => {
+                    const titleEl = item.querySelector('.MP1bk3ccfHC9V2SnPCGD');
+                    const nameEl = item.querySelector('.Jv6FtqUv5VoYARd2pp4y');
+                    const timeEl = item.querySelector('.FDBMBK87T0SHSZ_4swP6');
+                    const previewEl = item.querySelector('.lF_M7QiFB0ukHWpMfQde');
+                    const name = (titleEl && titleEl.getAttribute('title'))
+                        || (nameEl ? compact(nameEl) : '');
+                    return {
+                        buyer: name,
+                        time: timeEl ? compact(timeEl) : '',
+                        last_message: previewEl ? compact(previewEl) : '',
+                        raw_text: compact(item),
+                    };
+                }).filter(item => item.buyer);
+                const unique = [];
+                const seen = new Set();
+                for (const item of items) {
+                    const key = item.buyer + '|' + item.time + '|' + item.last_message;
+                    if (seen.has(key)) continue;
+                    seen.add(key);
+                    unique.push(item);
+                }
+                return unique;
+            }"""
+        )
+        return raw
+
+    @staticmethod
+    def _match_im_conversations(
+        conversations: list[dict[str, Any]], buyer: str
+    ) -> list[dict[str, Any]]:
+        exact = [item for item in conversations if item.get("buyer") == buyer]
+        if exact:
+            return exact
+        return [
+            item for item in conversations if buyer in str(item.get("buyer") or "")
+        ]
+
+    async def _click_im_conversation(
+        self,
+        page: Page,
+        buyer: str,
+        conversations: list[dict[str, Any]],
+    ) -> str:
+        if buyer:
+            matches = self._match_im_conversations(conversations, buyer)
+            if not matches:
+                names = "、".join(
+                    str(item.get("buyer") or "") for item in conversations
+                )
+                raise ActionError(
+                    f"未找到买家“{buyer}”的会话，当前会话：{names or '无'}"
+                )
+            exact = [item for item in matches if item.get("buyer") == buyer]
+            if len(matches) > 1 and not exact:
+                raise ActionError(
+                    f"买家“{buyer}”匹配到多个会话："
+                    + "、".join(str(item.get("buyer") or "") for item in matches)
+                )
+            selected = (exact or matches)[0]["buyer"]
+        else:
+            selected = str(conversations[0]["buyer"])
+        escaped = selected.replace('"', '\\"')
+        item = await self._visible_single(
+            page.locator(
+                f'.Zp7bklkS6VsCDNXr8niG:has(.MP1bk3ccfHC9V2SnPCGD[title="{escaped}"])'
+            ),
+            f"飞鸽会话“{selected}”",
+        )
+        await item.click()
+        await page.wait_for_timeout(600)
+        try:
+            await page.wait_for_function(
+                """expected => {
+                    const ta = document.querySelector(
+                        '[data-qa-id="qa-send-message-textarea"]'
+                    );
+                    return !!ta
+                        && (ta.getAttribute('placeholder') || '').includes(expected);
+                }""",
+                arg=selected,
+                timeout=8_000,
+            )
+        except PlaywrightTimeoutError:
+            raise ActionError(f"点击会话“{selected}”后聊天窗口未就绪") from None
+        return selected
+
+    async def _read_im_messages(self, page: Page) -> list[dict[str, Any]]:
+        raw = await page.evaluate(
+            """() => {
+                const compact = el => (el.innerText || '').replace(/\\s+/g, ' ').trim();
+                const rows = Array.from(
+                    document.querySelectorAll('.Ie29C7uLyEjZzd8JeS8A')
+                );
+                return rows.map((row, index) => {
+                    const bubble = row.querySelector('.leaveMessage');
+                    const timeEl = row.querySelector(
+                        '[class*="O4UWWFoQxgMq4AWHMq25"]'
+                    );
+                    const rawText = compact(row);
+                    let sender = 'system';
+                    let text = rawText;
+                    if (bubble) {
+                        sender = bubble.classList.contains('messageIsMe')
+                            ? 'seller'
+                            : 'buyer';
+                        text = compact(bubble);
+                    } else if (/邀请下单/.test(rawText)) {
+                        sender = 'seller_card';
+                    } else if (/系统消息/.test(rawText)) {
+                        sender = 'system';
+                    }
+                    if (/^系统消息\\s/.test(rawText)) sender = 'system';
+                    let time = timeEl ? compact(timeEl) : '';
+                    if (!time) {
+                        const match = rawText.match(
+                            /(?:昨天|今天|\\d{4}[-/]\\d{2}[-/]\\d{2})?\\s*\\d{1,2}:\\d{2}(?::\\d{2})?/
+                        );
+                        time = match ? match[0].trim() : '';
+                    }
+                    let senderLabel = null;
+                    if (/^智能客服\\s/.test(rawText)) senderLabel = '智能客服';
+                    else if (/^客服.+接入|^人工客服/.test(rawText)) senderLabel = '人工客服';
+                    return {
+                        index: index + 1,
+                        sender,
+                        sender_label: senderLabel,
+                        text,
+                        time,
+                        read: rawText.includes('已读'),
+                        raw_text: rawText,
+                    };
+                }).filter(item => item.text.length > 0);
+            }"""
+        )
+        return raw
 
     async def order_ship(self, payload: dict[str, Any]) -> dict[str, Any]:
         self._require_confirm(payload)

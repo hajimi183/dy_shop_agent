@@ -4,6 +4,7 @@
 Agent 侧只发送语义动作，不直接操作 Playwright 页面。
 """
 
+import asyncio
 from typing import Any
 
 import httpx
@@ -15,29 +16,64 @@ class BrowserActionError(RuntimeError):
     """Worker 不可用或动作执行失败。"""
 
 
-async def run_action(*, shop_id: str, action: str, payload: dict[str, Any]) -> dict[str, Any]:
+def _response_detail(response: httpx.Response) -> Any:
     try:
-        async with httpx.AsyncClient(
-            base_url=browser_settings.worker_url,
-            timeout=browser_settings.request_timeout_seconds,
-            trust_env=False,  # Worker 调用不走系统代理，避免 127.0.0.1 被代理劫持
-        ) as client:
-            response = await client.post(
-                "/v1/actions",
-                json={"shop_id": shop_id, "action": action, "payload": payload},
-            )
-    except httpx.TimeoutException as exc:
-        raise BrowserActionError(
-            f"浏览器动作 {action} 请求超时（{browser_settings.worker_url}）：{exc}"
-        ) from exc
-    except httpx.HTTPError as exc:
-        raise BrowserActionError(
-            f"无法连接浏览器 Worker（{browser_settings.worker_url}），"
-            f"动作 {action} 未执行：{exc}"
-        ) from exc
+        payload = response.json()
+    except ValueError:
+        return response.text.strip() or f"HTTP {response.status_code}"
+    if isinstance(payload, dict) and "detail" in payload:
+        return payload["detail"]
+    return payload
 
+
+def _detail_text(detail: Any) -> str:
+    if isinstance(detail, dict):
+        message = detail.get("message")
+        if message:
+            return str(message)
+        return str(detail)
+    return str(detail)
+
+
+async def run_action(*, shop_id: str, action: str, payload: dict[str, Any]) -> dict[str, Any]:
+    response: httpx.Response | None = None
+    for attempt in range(2):
+        try:
+            async with httpx.AsyncClient(
+                base_url=browser_settings.worker_url,
+                timeout=browser_settings.request_timeout_seconds,
+                trust_env=False,  # Worker 调用不走系统代理，避免 127.0.0.1 被代理劫持
+            ) as client:
+                response = await client.post(
+                    "/v1/actions",
+                    json={"shop_id": shop_id, "action": action, "payload": payload},
+                )
+            break
+        except httpx.ConnectError as exc:
+            # 连接都没建立说明请求未发送，可以安全重试一次
+            if attempt == 0:
+                await asyncio.sleep(0.5)
+                continue
+            raise BrowserActionError(
+                f"无法连接浏览器 Worker（{browser_settings.worker_url}），"
+                f"动作 {action} 未执行：{exc}"
+            ) from exc
+        except httpx.TimeoutException as exc:
+            raise BrowserActionError(
+                f"浏览器动作 {action} 请求超时（{browser_settings.worker_url}），"
+                "结果未知，请先确认页面状态后再决定是否重试："
+                f"{exc}"
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise BrowserActionError(
+                f"浏览器动作 {action} 请求失败（{browser_settings.worker_url}），"
+                f"结果未知：{exc}"
+            ) from exc
+
+    if response is None:
+        raise BrowserActionError(f"浏览器动作 {action} 未收到 Worker 响应")
     if response.status_code == 409:
-        detail = response.json().get("detail", "浏览器动作未完成，请稍后重试")
+        detail = _response_detail(response)
         if isinstance(detail, dict) and detail.get("login_required"):
             message = str(detail.get("message", "抖店未登录或登录已过期"))
             return {
@@ -52,10 +88,19 @@ async def run_action(*, shop_id: str, action: str, payload: dict[str, Any]) -> d
                 ),
             }
         raise BrowserActionError(
-            f"浏览器动作 {action} 失败：HTTP 409 {response.text}"
+            f"浏览器动作 {action} 失败：HTTP 409 {_detail_text(detail)}"
         )
     if response.status_code >= 400:
         raise BrowserActionError(
-            f"浏览器动作 {action} 失败：HTTP {response.status_code} {response.text}"
+            f"浏览器动作 {action} 失败：HTTP {response.status_code} "
+            f"{_detail_text(_response_detail(response))}"
         )
-    return response.json()
+    try:
+        data = response.json()
+    except ValueError as exc:
+        raise BrowserActionError(
+            f"浏览器动作 {action} 返回了无法解析的响应：{response.text[:300]}"
+        ) from exc
+    if not isinstance(data, dict):
+        raise BrowserActionError(f"浏览器动作 {action} 返回结构异常")
+    return data

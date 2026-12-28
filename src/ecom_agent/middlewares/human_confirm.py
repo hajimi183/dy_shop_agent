@@ -221,6 +221,79 @@ HUMAN_GATES: dict[str, HumanGate] = {
             ),
         ),
     ),
+    "aftersale_approve_refund": HumanGate(
+        title="同意售后退款需要人工确认售后单",
+        fields=(
+            _field(
+                "after_sale_id",
+                "售后编号",
+                required=True,
+                description="同意前请核对售后编号，确认后将直接退款且不可撤销",
+            ),
+        ),
+    ),
+    "im_send_message": HumanGate(
+        title="向买家发送飞鸽客服消息需要人工确认买家与内容",
+        fields=(
+            _field(
+                "buyer",
+                "买家昵称",
+                required=True,
+                description="必须与飞鸽会话列表里的买家昵称一致",
+            ),
+            _field(
+                "message",
+                "回复内容",
+                required=True,
+                description="最多 800 字，发送前请核对措辞与买家对象",
+            ),
+        ),
+    ),
+    "im_product_property_add": HumanGate(
+        title="向飞鸽商品知识库添加通用属性需要人工确认",
+        fields=(
+            _field(
+                "product_id",
+                "抖店商品 ID",
+                required=True,
+                description="纯数字商品 ID，例如 3861867836339257408",
+            ),
+            _field(
+                "property_key",
+                "属性名称",
+                required=True,
+                description="最多 20 个字符，例如 长度多长",
+            ),
+            _field(
+                "property_value",
+                "属性值",
+                required=True,
+                description="最多 500 个字符，例如 13cm",
+            ),
+        ),
+    ),
+    "im_knowledge_doc_upload": HumanGate(
+        title="向飞鸽知识库上传问答文档需要人工确认",
+        fields=(
+            _field(
+                "file_path",
+                "文档本地路径",
+                required=True,
+                description="Worker 所在电脑上的文档绝对路径（.xlsx/.docx/.pdf 等，最大 10MB）",
+            ),
+            _field(
+                "scope",
+                "关联商品范围",
+                required=True,
+                description="all=不限商品；product=指定商品",
+            ),
+            _field(
+                "product_id",
+                "商品 ID（指定商品时必填）",
+                description="纯数字抖店商品 ID，例如 3861867836339257408",
+            ),
+        ),
+    ),
     "shop_logout": HumanGate(
         title="注销抖店登录态需要人工确认",
         fields=(_field("shop_id", "店铺 ID", description="省略时默认 default"),),
