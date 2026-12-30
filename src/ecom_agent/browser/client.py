@@ -16,6 +16,12 @@ class BrowserActionError(RuntimeError):
     """Worker 不可用或动作执行失败。"""
 
 
+# 部分动作在 Worker 侧等待时间较长，客户端超时需略大于 Worker 侧超时
+_ACTION_TIMEOUT_SECONDS = {
+    "douyin.upload_video": 620,
+}
+
+
 def _response_detail(response: httpx.Response) -> Any:
     try:
         payload = response.json()
@@ -35,18 +41,44 @@ def _detail_text(detail: Any) -> str:
     return str(detail)
 
 
-async def run_action(*, shop_id: str, action: str, payload: dict[str, Any]) -> dict[str, Any]:
+def _current_context_key() -> str | None:
+    """从 Agent 运行时取当前认证用户，映射为 Worker 上下文键；无身份时返回 None。"""
+    try:
+        from ecom_agent.utils.shared import get_user_id
+
+        return f"u_{get_user_id()}"
+    except Exception:  # noqa: BLE001 - 脱离 LangGraph 运行时（脚本/测试）沿用默认上下文
+        return None
+
+
+async def run_action(
+    *,
+    shop_id: str,
+    action: str,
+    payload: dict[str, Any],
+    context_key: str | None = None,
+) -> dict[str, Any]:
+    effective_context_key = context_key or _current_context_key()
+    timeout_seconds = max(
+        browser_settings.request_timeout_seconds,
+        _ACTION_TIMEOUT_SECONDS.get(action, 0),
+    )
     response: httpx.Response | None = None
     for attempt in range(2):
         try:
             async with httpx.AsyncClient(
                 base_url=browser_settings.worker_url,
-                timeout=browser_settings.request_timeout_seconds,
+                timeout=timeout_seconds,
                 trust_env=False,  # Worker 调用不走系统代理，避免 127.0.0.1 被代理劫持
             ) as client:
                 response = await client.post(
                     "/v1/actions",
-                    json={"shop_id": shop_id, "action": action, "payload": payload},
+                    json={
+                        "shop_id": shop_id,
+                        "action": action,
+                        "payload": payload,
+                        "context_key": effective_context_key,
+                    },
                 )
             break
         except httpx.ConnectError as exc:
@@ -76,6 +108,18 @@ async def run_action(*, shop_id: str, action: str, payload: dict[str, Any]) -> d
         detail = _response_detail(response)
         if isinstance(detail, dict) and detail.get("login_required"):
             message = str(detail.get("message", "抖店未登录或登录已过期"))
+            if action.startswith("douyin."):
+                return {
+                    "ok": False,
+                    "action": action,
+                    "login_required": True,
+                    "message": (
+                        f"{message}；服务器上的浏览器当前未登录抖音创作者中心。"
+                        "请先询问用户是否要扫码登录；用户同意后调用 douyin_creator_login "
+                        "工具获取二维码地址，用户用手机抖音扫码登录服务器浏览器后，再重试刚才的动作。"
+                        "不要让用户自己打开抖音创作者中心或用自己设备登录，那不会改变服务器上的登录态。"
+                    ),
+                }
             return {
                 "ok": False,
                 "action": action,

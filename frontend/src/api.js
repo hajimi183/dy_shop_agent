@@ -7,7 +7,17 @@
  *   POST /threads/{thread_id}/runs/stream   body: RunCreateStreamingStateful（SSE）
  */
 
-export const DEFAULT_BASE_URL = "http://127.0.0.1:2024";
+import { authHeaders, clearSession } from "./session.js";
+
+const prodOrigin =
+  typeof window !== "undefined" && window.location?.origin
+    ? window.location.origin
+    : "http://127.0.0.1:2024";
+
+// 本地 npm run dev 仍连本机 2024；线上构建后默认走同域，由 Nginx 反向代理到 Agent Server
+export const DEFAULT_BASE_URL =
+  import.meta.env?.VITE_API_BASE_URL ||
+  (import.meta.env?.DEV ? "http://127.0.0.1:2024" : prodOrigin);
 const DEFAULT_REQUEST_TIMEOUT_MS = 15000;
 
 export function normalizeBaseUrl(baseUrl) {
@@ -18,7 +28,16 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = DEFAULT_REQUEST_T
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetch(url, { ...options, signal: controller.signal });
+    const response = await fetch(url, {
+      ...options,
+      headers: authHeaders(options.headers || {}),
+      signal: controller.signal,
+    });
+    if (response.status === 401) {
+      clearSession();
+      throw new Error("未登录或登录已过期，请重新登录");
+    }
+    return response;
   } catch (err) {
     if (err?.name === "AbortError") {
       throw new Error(`请求超时（${Math.round(timeoutMs / 1000)} 秒）`);
@@ -95,6 +114,46 @@ export async function createThread(baseUrl, options = {}) {
 }
 
 /**
+ * POST /threads/search
+ * 仅返回当前登录用户的会话（服务端按 owner 过滤）。
+ */
+export async function searchThreads(baseUrl, options = {}) {
+  const response = await fetchWithTimeout(`${normalizeBaseUrl(baseUrl)}/threads/search`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ limit: options.limit || 100, offset: 0 }),
+  });
+  if (!response.ok) throw await errorFromResponse(response);
+  return parseJsonResponse(response);
+}
+
+/** PATCH /threads/{thread_id}，用于重命名会话（metadata.title）。 */
+export async function updateThread(baseUrl, threadId, options = {}) {
+  const body = {};
+  if (options.metadata) body.metadata = options.metadata;
+  const response = await fetchWithTimeout(
+    `${normalizeBaseUrl(baseUrl)}/threads/${encodeURIComponent(threadId)}`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    },
+  );
+  if (!response.ok) throw await errorFromResponse(response);
+  return parseJsonResponse(response);
+}
+
+/** DELETE /threads/{thread_id}，删除会话。 */
+export async function deleteThread(baseUrl, threadId) {
+  const response = await fetchWithTimeout(
+    `${normalizeBaseUrl(baseUrl)}/threads/${encodeURIComponent(threadId)}`,
+    { method: "DELETE" },
+  );
+  if (!response.ok && response.status !== 204) throw await errorFromResponse(response);
+  return true;
+}
+
+/**
  * GET /threads/{thread_id}/state
  * 返回 { values, next, tasks, interrupts, checkpoint, ... }
  */
@@ -117,13 +176,17 @@ export async function streamRun(baseUrl, threadId, payload, { onEvent, signal } 
   try {
     response = await fetch(url, {
       method: "POST",
-      headers: {
+      headers: authHeaders({
         "Content-Type": "application/json",
         Accept: "text/event-stream",
-      },
+      }),
       body: JSON.stringify(payload),
       signal,
     });
+    if (response.status === 401) {
+      clearSession();
+      throw new Error("未登录或登录已过期，请重新登录");
+    }
   } catch (err) {
     if (err?.name === "AbortError") throw err;
     throw new Error(`无法连接 Agent Server：${err?.message || err}`);

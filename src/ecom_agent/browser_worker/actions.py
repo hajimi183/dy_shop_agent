@@ -3,8 +3,9 @@ import re
 import tempfile
 import time
 import uuid
+from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 import httpx
@@ -17,7 +18,11 @@ from playwright.async_api import (
 )
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from ecom_agent.browser_worker.session import BrowserSession, LoginRequired
+from ecom_agent.browser_worker.session import (
+    BrowserSession,
+    HumanTakeoverRequired,
+    LoginRequired,
+)
 from ecom_agent.browser_worker.settings import WorkerSettings
 
 DELIVERY_MODE_OPTIONS = ("现货", "预售", "现货预售混合")
@@ -155,6 +160,22 @@ class ListingAttributesData(BaseModel):
     confirm: bool = False
 
 
+class DouyinVideoUploadData(BaseModel):
+    """抖音创作者中心视频发布参数。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    title: str = Field(min_length=1)
+    file_path: str | None = None
+    video_url: str | None = None
+    description: str | None = None
+    tags: list[str] = Field(default_factory=list)
+    publish_strategy: Literal["immediate", "scheduled"] = "immediate"
+    publish_time: str | None = None
+    declaration: str | None = "内容由AI生成"
+    confirm: bool = False
+
+
 class OrderShipData(BaseModel):
     order_id: str = Field(min_length=1)
     tracking_number: str = Field(min_length=1)
@@ -180,6 +201,8 @@ class BrowserActions:
             "shop.snapshot": self.shop_snapshot,
             "shop.login": self.shop_login,
             "shop.logout": self.shop_logout,
+            "douyin.login": self.douyin_login,
+            "douyin.upload_video": self.douyin_upload_video,
             "listing.status": self.listing_status,
             "listing.pending_review": self.listing_pending_review,
             "listing.rejected": self.listing_rejected,
@@ -681,6 +704,465 @@ class BrowserActions:
             "authenticated": False,
             "message": "已注销服务器浏览器登录态，下次操作需要重新扫码登录",
         }
+
+    async def douyin_login(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """检查/生成抖音创作者中心扫码登录二维码；与抖店共用同一个浏览器上下文。"""
+        qr_url = await self.session.capture_douyin_creator_qr()
+        if qr_url is None:
+            return {
+                "authenticated": True,
+                "message": "抖音创作者中心当前已登录，无需扫码",
+            }
+        return {
+            "authenticated": False,
+            "qr_url": qr_url,
+            "message": "请打开二维码地址用手机抖音扫码登录创作者中心，登录成功后重试刚才的动作",
+        }
+
+    async def _download_video(self, url: str) -> Path:
+        """把远程视频（如 OSS 链接）下载到 Worker 临时目录，供上传控件使用。"""
+        parsed = urlparse(url)
+        suffix = Path(parsed.path).suffix.lower()
+        if suffix not in {".mp4", ".mov", ".m4v", ".webm", ".avi", ".mkv", ".flv"}:
+            suffix = ".mp4"
+        target_dir = Path(tempfile.gettempdir()) / "ecom-agent-videos"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target = target_dir / f"{int(time.time())}-{uuid.uuid4().hex[:8]}{suffix}"
+        try:
+            async with httpx.AsyncClient(
+                follow_redirects=True,
+                timeout=httpx.Timeout(300.0, connect=20.0),
+            ) as client:
+                async with client.stream("GET", url) as response:
+                    if response.status_code != 200:
+                        raise ActionError(
+                            f"下载视频失败（HTTP {response.status_code}）：{url}"
+                        )
+                    with target.open("wb") as file:
+                        async for chunk in response.aiter_bytes(1024 * 256):
+                            file.write(chunk)
+        except httpx.HTTPError as exc:
+            raise ActionError(f"下载视频失败：{type(exc).__name__}") from exc
+        if not target.is_file() or target.stat().st_size < 10_000:
+            target.unlink(missing_ok=True)
+            raise ActionError("下载的视频为空或文件过小")
+        return target
+
+    async def douyin_upload_video(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """在共享浏览器上下文里上传本地视频到抖音创作者中心并发布。"""
+        self._require_confirm(payload)
+        try:
+            data = DouyinVideoUploadData.model_validate(payload)
+        except ValidationError as exc:
+            raise ActionError(f"视频上传参数无效：{exc}") from exc
+
+        title = data.title.strip()
+        if not title:
+            raise ActionError("作品标题 title 不能为空")
+        if len(title) > 30:
+            raise ActionError("作品标题最多 30 个字符")
+        description = (data.description or "").strip()
+        tags: list[str] = []
+        for raw_tag in data.tags:
+            tag = str(raw_tag).strip().lstrip("#").strip()
+            if tag and tag not in tags:
+                tags.append(tag)
+
+        if data.file_path and data.file_path.strip():
+            video_path = Path(data.file_path.strip()).expanduser()
+            if not video_path.is_file():
+                raise ActionError(f"视频文件不存在：{data.file_path}")
+        else:
+            raw_url = (data.video_url or "").strip()
+            if not raw_url.lower().startswith(("http://", "https://")):
+                raise ActionError("缺少 video_url（http/https 视频链接）或本地 file_path")
+            video_path = await self._download_video(raw_url)
+        if video_path.suffix.lower() not in {
+            ".mp4",
+            ".mov",
+            ".m4v",
+            ".webm",
+            ".avi",
+            ".mkv",
+            ".flv",
+        }:
+            raise ActionError(f"不支持的视频文件格式：{video_path.suffix or '无后缀'}")
+        video_path = video_path.resolve()
+
+        publish_at: datetime | None = None
+        if data.publish_strategy == "scheduled":
+            raw_time = (data.publish_time or "").strip()
+            try:
+                publish_at = datetime.strptime(raw_time, "%Y-%m-%d %H:%M")
+            except ValueError as exc:
+                raise ActionError(
+                    "定时发布需要 publish_time，格式为 YYYY-MM-DD HH:MM"
+                ) from exc
+            if publish_at <= datetime.now():
+                raise ActionError("定时发布时间必须晚于当前时间")
+        declaration = (data.declaration or "").strip() or None
+
+        page = await self.session.open(self.settings.douyin_upload_url)
+        try:
+            await page.wait_for_load_state("networkidle", timeout=5_000)
+        except PlaywrightTimeoutError:
+            pass
+        await self.session.ensure_douyin_creator_authenticated()
+
+        upload_input: Locator | None = None
+        for selector in (
+            "input.upload-btn-input, div[class^='container'] input[accept]",
+            "div[class^='container'] input[type='file'], "
+            "div[class^='container'] input.upload-input",
+            "div[class^='container'] input",
+        ):
+            candidate = page.locator(selector).first
+            try:
+                if await candidate.count():
+                    upload_input = candidate
+                    break
+            except PlaywrightError:
+                continue
+        if upload_input is None:
+            if not await self.session.is_douyin_creator_authenticated():
+                raise LoginRequired(
+                    "请在 Worker 浏览器中完成抖音创作者中心登录，然后重试"
+                )
+            return {
+                "status": "failed",
+                "stage": "upload_input",
+                "verified": False,
+                "url": page.url,
+                "message": "上传页未找到视频文件输入框，页面可能已改版",
+            }
+        await upload_input.set_input_files(str(video_path))
+
+        stage = "open_publish_page"
+        try:
+            publish_ready = False
+            deadline = time.monotonic() + 120
+            while time.monotonic() < deadline:
+                current_url = page.url
+                if (
+                    "content/publish" in current_url
+                    or "content/post/video" in current_url
+                ):
+                    publish_ready = True
+                    break
+                if "creator.douyin.com" not in current_url:
+                    raise LoginRequired(
+                        "请在 Worker 浏览器中完成抖音创作者中心登录，然后重试"
+                    )
+                await asyncio.sleep(0.5)
+            if not publish_ready:
+                return {
+                    "status": "failed",
+                    "stage": stage,
+                    "verified": False,
+                    "url": page.url,
+                    "message": "上传视频后等待进入发布页超时，可能是视频过大或页面改版",
+                }
+
+            stage = "fill_title"
+            title_input = page.locator('input[placeholder*="填写作品标题"]').first
+            await title_input.wait_for(state="visible", timeout=90_000)
+            await title_input.fill(title)
+
+            stage = "fill_description"
+            description_editor = page.locator(
+                'div.zone-container[contenteditable="true"]'
+            ).first
+            await description_editor.wait_for(state="visible", timeout=60_000)
+            await description_editor.click()
+            await page.keyboard.press("Control+KeyA")
+            await page.keyboard.press("Delete")
+            if description:
+                await page.keyboard.type(description)
+            for tag in tags:
+                await page.keyboard.type(f" #{tag}")
+                await page.keyboard.press("Space")
+            await page.keyboard.press("Escape")
+
+            stage = "upload_video"
+            upload_deadline = time.monotonic() + 300
+            failure_retries = 0
+            while time.monotonic() < upload_deadline:
+                if (
+                    await page.locator(
+                        '[class^="long-card"] div:has-text("重新上传")'
+                    ).count()
+                    > 0
+                ):
+                    break
+                if (
+                    await page.locator(
+                        'div.progress-div > div:has-text("上传失败")'
+                    ).count()
+                    > 0
+                ):
+                    failure_retries += 1
+                    if failure_retries > 3:
+                        return {
+                            "status": "failed",
+                            "stage": stage,
+                            "verified": False,
+                            "url": page.url,
+                            "message": "视频上传多次失败，已停止重试，请检查视频文件与网络",
+                        }
+                    await page.locator(
+                        'div.progress-div [class^="upload-btn-input"]'
+                    ).set_input_files(str(video_path))
+                await asyncio.sleep(2)
+            else:
+                return {
+                    "status": "failed",
+                    "stage": stage,
+                    "verified": False,
+                    "url": page.url,
+                    "message": "等待视频上传完成超时，请检查视频大小或网络",
+                }
+
+            stage = "declaration"
+            if declaration:
+                applied = await self._douyin_set_declaration(page, declaration)
+                if not applied:
+                    return {
+                        "status": "failed",
+                        "stage": stage,
+                        "verified": False,
+                        "url": page.url,
+                        "message": (
+                            f"自主声明「{declaration}」设置失败，已停止发布（未提交）"
+                        ),
+                    }
+
+            stage = "schedule"
+            if publish_at is not None:
+                await self._douyin_set_schedule_time(page, publish_at)
+
+            stage = "publish"
+            publish_deadline = time.monotonic() + 120
+            while time.monotonic() < publish_deadline:
+                await page.evaluate(
+                    "() => { document.querySelectorAll("
+                    "'.shepherd-element, .shepherd-modal-overlay-container, "
+                    "[class*=\"mention-wrapper\"]').forEach(e => e.remove()); }"
+                )
+                sms_input = page.locator(
+                    'input[placeholder*="验证码"], input[type="tel"], '
+                    'input[placeholder*="短信"], input[placeholder*="手机号"]'
+                ).first
+                if await sms_input.count() and await sms_input.is_visible():
+                    raise HumanTakeoverRequired(
+                        "发布视频时触发抖音短信验证，请在 Worker 浏览器窗口中人工完成验证后重试"
+                    )
+                publish_button = page.get_by_role("button", name="发布", exact=True)
+                if await publish_button.count():
+                    try:
+                        await publish_button.click(force=True)
+                    except PlaywrightError:
+                        pass
+                try:
+                    await page.wait_for_url(
+                        f"{self.settings.douyin_manage_url}**", timeout=3_000
+                    )
+                    return {
+                        "status": "completed",
+                        "verified": True,
+                        "title": title,
+                        "publish_strategy": data.publish_strategy,
+                        "publish_time": (
+                            publish_at.strftime("%Y-%m-%d %H:%M")
+                            if publish_at is not None
+                            else None
+                        ),
+                        "declaration": declaration,
+                        "url": page.url,
+                        "message": "视频已发布到抖音，已跳转到作品管理页",
+                    }
+                except PlaywrightTimeoutError:
+                    await self._douyin_handle_auto_cover(page)
+                    await asyncio.sleep(0.5)
+            return {
+                "status": "unverified",
+                "stage": stage,
+                "verified": False,
+                "title": title,
+                "url": page.url,
+                "message": "已尝试点击发布，但未确认跳转到作品管理页，请先人工核对是否发布成功",
+            }
+        except (PlaywrightTimeoutError, PlaywrightError) as exc:
+            return {
+                "status": "failed",
+                "stage": stage,
+                "verified": False,
+                "url": page.url,
+                "message": f"视频上传流程在「{stage}」阶段失败：{exc}",
+            }
+
+    async def _douyin_native_click(self, page: Page, locator: Locator) -> bool:
+        """抖音自定义组件只认完整原生事件序列，普通 click 常静默失效。"""
+        try:
+            await locator.scroll_into_view_if_needed(timeout=5_000)
+        except PlaywrightError:
+            pass
+        try:
+            box = await locator.bounding_box()
+        except PlaywrightError:
+            box = None
+        if not box:
+            try:
+                await locator.click(timeout=8_000)
+                return True
+            except PlaywrightError:
+                return False
+        x = box["x"] + box["width"] / 2
+        y = box["y"] + box["height"] / 2
+        try:
+            await page.mouse.move(x, y)
+            await asyncio.sleep(0.15)
+            await page.mouse.click(x, y)
+            await asyncio.sleep(0.2)
+            await page.evaluate(
+                """({x, y}) => {
+                    const el = document.elementFromPoint(x, y);
+                    if (!el) return;
+                    const opts = {bubbles:true,cancelable:true,composed:true,clientX:x,clientY:y,view:window,pointerId:1,pointerType:'mouse',isPrimary:true,button:0,buttons:1};
+                    for (const t of ['pointerover','pointerenter','pointerdown','mousedown','pointerup','mouseup','click']) {
+                        const C = t.startsWith('pointer') ? PointerEvent : MouseEvent;
+                        try { el.dispatchEvent(new C(t, opts)); } catch(e){ try { el.dispatchEvent(new MouseEvent(t, opts)); } catch(_) {} }
+                    }
+                }""",
+                {"x": x, "y": y},
+            )
+            return True
+        except PlaywrightError:
+            return False
+
+    async def _douyin_clear_overlays(self, page: Page) -> None:
+        """清掉会拦截点击的话题/@提及下拉、Semi 非模态浮层与新手引导层。"""
+        try:
+            await page.keyboard.press("Escape")
+        except PlaywrightError:
+            pass
+        try:
+            await page.evaluate(
+                """() => {
+                    if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+                    document.querySelectorAll('.shepherd-element,.shepherd-modal-overlay-container').forEach(e=>e.remove());
+                    document.querySelectorAll('[class*="mention-wrapper"]').forEach(e=>{ const p=e.closest('.semi-portal'); (p||e).remove(); });
+                    document.querySelectorAll('.semi-portal').forEach(e=>{ if(!e.querySelector('.semi-modal, .semi-modal-content')) e.remove(); });
+                }"""
+            )
+        except PlaywrightError:
+            pass
+        await page.wait_for_timeout(400)
+
+    async def _douyin_set_declaration(self, page: Page, declaration: str) -> bool:
+        """在发布页设置「自主声明」（如 内容由AI生成）；失败返回 False。"""
+        try:
+            await self._douyin_clear_overlays(page)
+            entry = None
+            for text in (
+                "请选择自主声明",
+                "请选择声明类型",
+                "添加自主声明",
+                "自主声明",
+                "作品声明",
+            ):
+                candidate = page.get_by_text(text).first
+                if await candidate.count():
+                    entry = candidate
+                    break
+            if entry is not None:
+                try:
+                    await entry.scroll_into_view_if_needed(timeout=3_000)
+                except PlaywrightError:
+                    pass
+                try:
+                    await entry.click(timeout=6_000)
+                except PlaywrightError:
+                    await self._douyin_native_click(page, entry)
+                await page.wait_for_timeout(1_200)
+            dialog = page.locator(".semi-modal-content").filter(
+                has_text="请选择声明类型"
+            ).first
+            if await dialog.count() == 0:
+                dialog = page.locator(".semi-modal-body").filter(
+                    has_text="请选择声明类型"
+                ).first
+            if await dialog.count() == 0:
+                return False
+            await dialog.wait_for(state="visible", timeout=6_000)
+            option = dialog.locator("label.semi-radio").filter(
+                has=page.locator(f'.semi-radio-addon:text-is("{declaration}")')
+            ).first
+            if await option.count() == 0:
+                option = dialog.locator("label.semi-radio").filter(
+                    has_text=declaration
+                ).first
+            if await option.count():
+                try:
+                    await option.click(timeout=6_000)
+                except PlaywrightError:
+                    await self._douyin_native_click(page, option)
+            else:
+                await dialog.get_by_text(declaration, exact=True).first.click(
+                    timeout=6_000, force=True
+                )
+            await page.wait_for_timeout(400)
+            confirm_btn = dialog.locator("button.semi-button-primary").filter(
+                has_text="确定"
+            ).first
+            if await confirm_btn.count() == 0:
+                confirm_btn = dialog.get_by_role("button", name="确定").first
+            if await confirm_btn.count() == 0:
+                confirm_btn = page.get_by_role("button", name="确定").first
+            try:
+                await confirm_btn.click(timeout=6_000)
+            except PlaywrightError:
+                await self._douyin_native_click(page, confirm_btn)
+            try:
+                await dialog.wait_for(state="hidden", timeout=6_000)
+            except PlaywrightTimeoutError:
+                pass
+            return True
+        except (PlaywrightError, ActionError):
+            return False
+
+    async def _douyin_handle_auto_cover(self, page: Page) -> bool:
+        """发布时若提示「请设置封面后再发布」，选择推荐封面兜底。"""
+        try:
+            hint = page.get_by_text("请设置封面后再发布").first
+            if not await hint.count() or not await hint.is_visible():
+                return False
+            recommend_cover = page.locator('[class^="recommendCover-"]').first
+            if not await recommend_cover.count():
+                return False
+            try:
+                await recommend_cover.click(timeout=5_000)
+            except PlaywrightError:
+                await self._douyin_native_click(page, recommend_cover)
+            await asyncio.sleep(1)
+            confirm_text = page.get_by_text("是否确认应用此封面？").first
+            if await confirm_text.count() and await confirm_text.is_visible():
+                await page.get_by_role("button", name="确定").click(timeout=5_000)
+                await asyncio.sleep(1)
+            return True
+        except (PlaywrightError, ActionError):
+            return False
+
+    async def _douyin_set_schedule_time(self, page: Page, publish_at: datetime) -> None:
+        """选择「定时发布」并填写发布时间（YYYY-MM-DD HH:MM）。"""
+        label = page.locator("[class^='radio']:has-text('定时发布')").first
+        await label.click(timeout=8_000)
+        await asyncio.sleep(1)
+        input_box = page.locator('.semi-input[placeholder="日期和时间"]').first
+        await input_box.click(timeout=8_000)
+        await page.keyboard.press("Control+KeyA")
+        await page.keyboard.type(publish_at.strftime("%Y-%m-%d %H:%M"))
+        await page.keyboard.press("Enter")
+        await asyncio.sleep(1)
 
     async def listing_status(self, payload: dict[str, Any]) -> dict[str, Any]:
         external_sku = self._required_string(payload, "external_sku")

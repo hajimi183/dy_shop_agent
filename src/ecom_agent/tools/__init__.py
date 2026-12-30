@@ -1,10 +1,12 @@
 from langchain_core.tools import BaseTool
 
+from ecom_agent.tools.douyin_video import douyin_creator_login, douyin_video_upload
 from ecom_agent.tools.market import (
-    market_hot_product_negative_reviews,
+    market_collect_negative_reviews,
     market_hot_products,
+    market_query_stored_reviews,
 )
-from ecom_agent.tools.media import video_pipeline_run
+from ecom_agent.tools.video_gen import happywan_generate_video
 from ecom_agent.tools.shop import (
     aftersale_detail,
     aftersale_approve_refund,
@@ -44,6 +46,9 @@ _AVAILABLE_TOOLS: dict[str, BaseTool] = {
     "shop_snapshot": shop_snapshot,
     "shop_login": shop_login,
     "shop_logout": shop_logout,
+    "happywan_generate_video": happywan_generate_video,
+    "douyin_creator_login": douyin_creator_login,
+    "douyin_video_upload": douyin_video_upload,
     "listing_status": listing_status,
     "listing_all": listing_all,
     "listing_pending_review": listing_pending_review,
@@ -73,9 +78,9 @@ _AVAILABLE_TOOLS: dict[str, BaseTool] = {
     "im_send_message": im_send_message,
     "im_product_property_add": im_product_property_add,
     "im_knowledge_doc_upload": im_knowledge_doc_upload,
-    "video_pipeline_run": video_pipeline_run,
     "market_hot_products": market_hot_products,
-    "market_hot_product_negative_reviews": market_hot_product_negative_reviews,
+    "market_collect_negative_reviews": market_collect_negative_reviews,
+    "market_query_stored_reviews": market_query_stored_reviews,
 }
 
 

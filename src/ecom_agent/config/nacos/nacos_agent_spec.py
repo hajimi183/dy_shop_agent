@@ -57,6 +57,8 @@ def _fallback_spec(agent_name: str) -> AgentSpec:
 @func_cache(ttl=nacos_settings.ttl, lazy=True)
 async def get_agent_spec(agent_name: str) -> AgentSpec:
     """读取 AgentSpec，并拼接系统指令、关联 Prompt 与 MCP 端点。"""
+    if not nacos_settings.server_address:
+        return _fallback_spec(agent_name)
     try:
         access_token = await get_access_token()
     except Exception:  # noqa: BLE001 - Nacos 不可用时先降级，等下次 TTL 刷新恢复

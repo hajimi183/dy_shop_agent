@@ -1,6 +1,6 @@
 # dy_shop_agent
 
-> 面向抖音电商的 AI Agent：把**抖店运营、飞鸽客服与知识库、市场选品与差评洞察、短视频素材生成**串成一条自然语言工作流。
+> 面向抖音电商的 AI Agent：把**抖店运营、飞鸽客服与知识库、市场选品与差评洞察、happywan 视频生成与抖音发布**串成一条自然语言工作流。
 
 [![Python](https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![LangGraph](https://img.shields.io/badge/LangGraph-1.x-1C3C3C)](https://github.com/langchain-ai/langgraph)
@@ -15,13 +15,13 @@
 
 - **自然语言操作店铺**：商品查询 / 创建 / 编辑 / 发布 / 上下架、类目属性补全、订单查询与发货、售后查询与同意退款、优惠券与联盟状态查询。
 - **飞鸽 IM 与知识库**：会话与消息读取、消息回复、商品知识库通用属性写入、问答知识文档（xlsx 等）上传解析。
-- **多 Agent 编排**：基于 Deep Agents 的 `main_agent` 调度 `douyin_shop_agent` 与 `market_analysis_agent`，职责清晰、可独立扩展。
-- **浏览器 Worker（Playwright）**：持久化 Edge 登录态，直接复用你已登录的抖店 / 飞鸽会话；动作失败时自动截图 + 视觉诊断，回传给模型自纠错。
+- **多 Agent 编排**：基于 Deep Agents 的 `main_agent` 调度 `douyin_shop_agent`、`market_analysis_agent`、`video_agent`，职责清晰、可独立扩展。
+- **浏览器 Worker（Playwright）**：持久化浏览器登录态，同一个上下文里串行完成抖店 / 飞鸽 / 抖音创作者中心操作；动作失败时自动截图 + 视觉诊断，回传给模型自纠错。
 - **人工确认中间件**：LangGraph `interrupt / resume` 实现表单式人工确认，可展示动态提示、逐字段修改参数，确认后才真正执行。
-- **市场洞察闭环**：蝉妈妈热销榜选品、抖音商品详情与商城差评库（PostgreSQL 缓存 + 手机 ADB 采集），自带选品页 `/` 与差评库页 `/reviews`。
-- **素材生成**：脚本 → 图像 / TTS / 视频合成 → 质检的短视频管线，可作为视频 Agent 或独立工作流使用。
-- **配置化 Agent 资源**：AgentSpec、Prompt、MCP 配置托管在 Nacos，支持本地快照兜底与幂等自举脚本。
-- **可观测**：Langfuse 追踪与评测，前端 SSE 流式展示执行过程与工具调用。
+- **市场洞察闭环**：蝉妈妈热销榜选品、抖音商品详情与商城差评库（SQLite 本地缓存 + 手机 ADB 采集），自带选品页 `/` 与差评库页 `/reviews`。
+- **视频生成与发布**：`video_agent` 直接调用阿里云百炼 happywan，一段文本 + 一张照片生成带原生人声的视频并直传阿里云 OSS；`douyin_shop_agent` 负责扫码登录创作者中心并上传发布抖音。
+- **配置化 Agent 资源**：AgentSpec、Prompt、MCP 配置可托管在 Nacos，但 Nacos 是可选的：不可用或留空时自动读取仓库内置快照 `default_agentspecs.json`。
+- **可观测**：Langfuse 追踪与评测（可选），前端 SSE 流式展示执行过程与工具调用。
 
 ## 系统架构
 
@@ -29,17 +29,19 @@
 flowchart LR
   U[用户] --> FE["Vue 3 前端<br/>127.0.0.1:5173"]
   FE -->|"LangGraph API / SSE"| AG["Agent Server 2024<br/>main_agent"]
-  AG --> SA["douyin_shop_agent<br/>32 个抖店 / 飞鸽工具"]
+  AG --> SA["douyin_shop_agent<br/>34 个抖店 / 飞鸽 / 抖音上传工具"]
   AG --> MA["market_analysis_agent<br/>选品与差评分析"]
-  AG --> VA["video_agent / video_pipeline<br/>短视频素材"]
-  AG -.-> NACOS[("Nacos 8848<br/>AgentSpec / Prompt / MCP")]
-  AG -.-> LF[("Langfuse<br/>追踪与评测")]
-  SA --> WK["Browser Worker 8931<br/>Playwright + Edge 持久化会话"]
-  WK --> DY["抖店后台 / 飞鸽 IM / 飞鸽知识库"]
+  AG --> VA["video_agent<br/>happywan 文本 + 图片生成视频"]
+  AG -.-> NACOS[("Nacos 8848（可选）<br/>AgentSpec / Prompt / MCP")]
+  AG -.-> LF[("Langfuse（可选）<br/>追踪与评测")]
+  AG --> SNAP["内置快照 default_agentspecs.json"]
+  SA --> WK["Browser Worker 8931<br/>Playwright 持久化会话"]
+  WK --> DY["抖店后台 / 飞鸽 IM / 飞鸽知识库 / 抖音创作者中心"]
   MA --> MS["市场分析服务 8932"]
   MS --> CM["蝉妈妈 / 抖音详情"]
-  MS --> PG[("PostgreSQL 差评库")]
-  VA --> MEDIA["素材生成服务<br/>图像 / TTS / 视频合成"]
+  MS --> SQ[("SQLite 差评库<br/>~/.ecom_agent/reviews.sqlite3")]
+  VA --> OSS[("阿里云 OSS<br/>输入图片 + 生成视频")]
+  OSS --> HW["阿里云百炼 happywan"]
 ```
 
 | 服务 | 默认地址 | 说明 |
@@ -48,16 +50,17 @@ flowchart LR
 | Agent Server | `http://127.0.0.1:2024` | LangGraph dev，提供 `main_agent` 及子 Agent/图 |
 | Browser Worker | `http://127.0.0.1:8931` | FastAPI + Playwright，负责所有页面自动化动作 |
 | 市场分析服务 | `http://127.0.0.1:8932` | 蝉妈妈选品与抖音差评库接口及展示页 |
-| Nacos | `http://127.0.0.1:8848` | 配置中心（控制台默认 `8080`） |
+| Nacos | `http://127.0.0.1:8848` | 可选配置中心（控制台默认 `8080`）；不用时自动读内置快照 |
 | Langfuse | `http://127.0.0.1:3000` | 可选，链路追踪与评测 |
 
 ## 功能一览
 
-### 1. 抖店运营（`douyin_shop_agent`，32 个工具）
+### 1. 抖店运营与抖音视频发布（`douyin_shop_agent`，34 个工具）
 
 | 模块 | 工具 | 说明 |
 | --- | --- | --- |
 | 店铺 | `shop_snapshot`、`shop_login`、`shop_logout` | 店铺快照与登录态管理；注销需人工确认 |
+| 抖音视频 | `douyin_creator_login`、`douyin_video_upload` | 获取抖音创作者中心登录二维码；上传视频并发布（立即 / 定时），发布前需人工确认 |
 | 商品查询 | `listing_status`、`listing_all`、`listing_pending_review`、`listing_rejected`、`listing_banned`、`listing_selling`、`listing_sold_out`、`listing_offline`、`listing_approved` | 按状态查询商品与审核记录 |
 | 商品写操作 | `listing_create`、`listing_update`、`listing_attributes_update`、`listing_publish`、`listing_off_shelf`、`listing_on_shelf` | 需人工确认，支持动态校验提示与失败诊断 |
 | 订单 | `order_list`、`order_detail`、`order_pending_ship`、`order_ship` | 全状态订单查询、详情、待发货与发货（发货需确认） |
@@ -71,20 +74,22 @@ flowchart LR
 | 工具 / 页面 | 说明 |
 | --- | --- |
 | `market_hot_products` | 通过市场服务查询蝉妈妈热销榜，做价格、销量、佣金、店铺等统计分析 |
-| `market_hot_product_negative_reviews` | 按关键词抓取/读取抖音商城热销商品的差评，写入 PostgreSQL 缓存并做痛点归纳 |
+| `market_collect_negative_reviews` | 专门通过 ADB 连接安卓手机，按关键词取销量排序前 `shops` 家商家/商品、每家前 `per_shop` 条差评，写入 SQLite 缓存；没有手机或云端不可用时返回明确失败原因 |
+| `market_query_stored_reviews` | 只读查询已写入 SQLite 的差评：关键词留空返回已入库关键词清单，填写关键词返回该关键词差评（支持按商家过滤与分页），绝不触发 ADB 采集 |
 | 选品页 `/` | 浏览器访问 `http://127.0.0.1:8932/`，表单查询热销榜与商品详情 |
 | 差评库页 `/reviews` | 浏览器访问 `http://127.0.0.1:8932/reviews`，浏览已缓存的差评与搜索历史 |
 
-### 3. 素材生成
+### 3. 视频生成与抖音发布
 
-- `video_agent` / `video_pipeline_run`：根据商品、卖点、人群、时长与风格生成分镜脚本，调用图像、TTS 与视频合成服务产出成片并质检。
-- 需要配置 `MEDIA_BASE_URL`、`MEDIA_API_KEY` 等素材服务参数。
+- `video_agent` 只挂载 `happywan_generate_video`：直接调用阿里云百炼 happywan，输入一段文本 + 一张照片（本地路径或图片 URL）即可生成带原生人声的视频；`duration` 支持 2~45 秒，默认读 `DASHSCOPE_I2V_DURATION`。
+- 本地照片会先自动上传到阿里云 OSS 换取 URL；生成后的视频在内存中直传 OSS，不落本地磁盘，工具返回 `video_url`（默认 7 天签名链接）与 `object_key`。
+- 发布到抖音时由主 Agent 转交 `douyin_shop_agent`：未登录创作者中心时先调用 `douyin_creator_login` 返回扫码二维码，登录后 `douyin_video_upload` 上传并发布（需人工确认弹窗确认，支持立即/定时发布）。
 
 ### 4. 人工确认（Human-in-the-loop）
 
 以下高风险动作在真正执行前都会触发人工确认弹窗，可在弹窗内直接修改字段后再确认：
 
-`listing_create`、`listing_update`、`listing_attributes_update`、`listing_publish`、`listing_off_shelf`、`listing_on_shelf`、`order_ship`、`aftersale_approve_refund`、`im_send_message`、`im_product_property_add`、`im_knowledge_doc_upload`、`shop_logout`。
+`listing_create`、`listing_update`、`listing_attributes_update`、`listing_publish`、`listing_off_shelf`、`listing_on_shelf`、`order_ship`、`aftersale_approve_refund`、`im_send_message`、`im_product_property_add`、`im_knowledge_doc_upload`、`shop_logout`、`douyin_video_upload`。
 
 > 未显式传入 `confirm=true` 时，工具与 Worker 均会拒绝执行写操作。
 
@@ -92,15 +97,15 @@ flowchart LR
 
 ### 环境要求
 
-- Windows 10/11（脚本以 PowerShell 为例；Worker 默认使用系统 Microsoft Edge，无需额外安装 Chromium）
+- Windows 10/11 或 Ubuntu 22.04/24.04（Linux 需安装 Chromium + 中文字体，见部署说明）
 - Python **3.13.11** + [uv](https://docs.astral.sh/uv/)（或自行使用 `.venv` + pip）
-- Node.js 18+ / npm
-- Docker Desktop（用于启动 Nacos，可选同时启动 Langfuse）
+- Node.js 18+ / npm（仅构建/开发前端需要）
+- Nacos / Langfuse：**可选**，不部署也能运行（自动使用仓库内置快照）
 - 可选组件：
-  - PostgreSQL：差评库缓存
-  - ADB + 开启 USB 调试的安卓手机：抖音商城差评自动采集
-  - 阿里云 OSS：把登录二维码上传为可公网访问的签名 URL
-  - 素材生成服务：短视频管线
+  - SQLite：差评库缓存（Python 内置，无需额外安装）
+  - ADB + 开启 USB 调试的安卓手机：抖音商城差评自动采集（只在运行市场服务的机器需要）
+  - 阿里云 OSS：登录二维码展示、happywan 输入图片与生成视频存储
+  - 阿里云百炼 `DASHSCOPE_API_KEY`：happywan 视频生成
 
 ### 1. 安装依赖
 
@@ -118,9 +123,9 @@ Set-Location ..
 
 ```powershell
 Copy-Item .env.example .env
-# 编辑 .env，至少填写模型与 Nacos 配置：
+# 编辑 .env，至少填写对话模型、百炼与 OSS 配置：
 # OPENAI_API_KEY / OPENAI_BASE_URL / OPENAI_DEFAULT_MODEL
-# NACOS_SERVER_ADDRESS / NACOS_USERNAME / NACOS_PASSWORD
+# DASHSCOPE_API_KEY / BROWSER_WORKER_OSS_*
 ```
 
 如需同时使用 Langfuse + Nacos 的 Docker Compose：
@@ -135,14 +140,17 @@ Copy-Item deploy/langfuse/.env.example deploy/langfuse/.env
 | 分组 | 关键变量 | 说明 |
 | --- | --- | --- |
 | 模型 | `OPENAI_API_KEY`、`OPENAI_BASE_URL`、`OPENAI_DEFAULT_MODEL` | OpenAI 兼容模型服务 |
-| Nacos | `NACOS_SERVER_ADDRESS`、`NACOS_NAMESPACE_ID`、`NACOS_USERNAME`、`NACOS_PASSWORD`、`NACOS_TTL` | AgentSpec / Prompt / MCP / 业务配置 |
-| Langfuse | `LANGFUSE_PUBLIC_KEY`、`LANGFUSE_SECRET_KEY`、`LANGFUSE_BASE_URL` | 追踪与评测（可选） |
-| Browser Worker | `BROWSER_WORKER_URL`、`BROWSER_WORKER_CHANNEL`、`BROWSER_WORKER_PROFILE_DIR`、`BROWSER_WORKER_HEADLESS` | Worker 地址、Edge 通道、登录态目录 |
-| OSS 二维码 | `BROWSER_WORKER_OSS_*` | 不配置时退回本地 `file://` 地址 |
-| 差评库 | `DOUYIN_REVIEWS_DATABASE_URL`、`DOUYIN_REVIEW_OUTPUT_DIR` | PostgreSQL 连接与采集 CSV 目录 |
-| 素材服务 | `MEDIA_BASE_URL`、`MEDIA_API_KEY` | 图像 / TTS / 视频合成 |
+| Nacos（可选） | `NACOS_SERVER_ADDRESS`、`NACOS_NAMESPACE_ID`、`NACOS_USERNAME`、`NACOS_PASSWORD`、`NACOS_TTL` | 留空则不连接 Nacos，直接读内置快照 |
+| Langfuse（可选） | `LANGFUSE_PUBLIC_KEY`、`LANGFUSE_SECRET_KEY`、`LANGFUSE_BASE_URL`、`TRACE_ENVIRONMENT` | 追踪与评测 |
+| Browser Worker | `BROWSER_WORKER_URL`、`BROWSER_WORKER_CHANNEL`、`BROWSER_WORKER_PROFILE_DIR`、`BROWSER_WORKER_HEADLESS` | Worker 地址、浏览器通道（Linux 留空用 Chromium）、登录态目录 |
+| OSS | `BROWSER_WORKER_OSS_*` | 登录二维码、happywan 输入图片与生成视频存储 |
+| 视频模型 | `DASHSCOPE_API_KEY`、`DASHSCOPE_I2V_RESOLUTION`、`DASHSCOPE_I2V_DURATION`、`HAPPYWAN_VIDEO_URL_EXPIRES_SECONDS` | happywan 生成视频与输出链接有效期 |
+| 市场服务 | `CHANMAMA_SERVICE_URL`、`CHANMAMA_SESSION_FILE`、`MARKET_BROWSER_CHANNEL` | 市场服务地址、蝉妈妈登录态、详情页浏览器通道 |
+| 差评库 | `DOUYIN_REVIEWS_SQLITE_PATH`、`DOUYIN_REVIEW_OUTPUT_DIR` | SQLite 文件路径（默认 `~/.ecom_agent/reviews.sqlite3`）与采集 CSV 目录 |
 
-### 3. 启动 Nacos 并发布 Agent 配置
+### 3. 启动 Nacos 并发布 Agent 配置（可选）
+
+不启动 Nacos 时，Agent 会自动读取内置快照 [`default_agentspecs.json`](src/ecom_agent/config/nacos/default_agentspecs.json)，无需执行本节。需要在线维护配置时再执行：
 
 ```powershell
 # 启动 Nacos + Langfuse（如只需要 Nacos，可在命令末尾加服务名 nacos）
@@ -180,7 +188,7 @@ curl.exe -sS http://127.0.0.1:8931/health
 uv run langgraph dev --no-browser
 ```
 
-可用图定义见 [`langgraph.json`](langgraph.json)：`main_agent`、`douyin_shop_agent`、`market_analysis_agent`、`video_agent`、`video_pipeline`。
+可用图定义见 [`langgraph.json`](langgraph.json)：`main_agent`、`douyin_shop_agent`、`market_analysis_agent`、`video_agent`。
 
 **终端 3 · 市场分析服务（8932）**
 
@@ -194,7 +202,8 @@ uv run python -m ecom_agent.market.app
 差评采集（可选，需要手机 USB 调试）：
 
 ```powershell
-python deploy/douyin_mall_reviews.py 扳手 10
+# 按销量排序取前 3 家商家/商品，每家前 10 条差评；入库时同时记录商家名称与销量排名
+python deploy/douyin_mall_reviews.py 扳手 --shops 3 --per-shop 10
 ```
 
 **终端 4 · 前端（5173）**
@@ -228,7 +237,9 @@ curl.exe -sS http://127.0.0.1:8932/health   # 市场服务
 - 「把 `C:\Users\30331\Desktop\扳手_商品知识问答.xlsx` 上传到飞鸽问答知识库，指定商品 `3861867836339257408`」
 - 「把 `C:\Users\30331\Desktop\扳手_商品知识问答.xlsx` 上传到飞鸽问答知识库，不限商品」
 - 「用蝉妈妈看看最近 7 天热销榜，挑几个适合店铺的品」
-- 「分析热销商品 `xxxx` 的差评，总结主要槽点」
+- 「查一下已入库的「扳手」差评；如果是新关键词，再用 ADB 采集前 3 家商家、每家前 10 条差评并入库」
+- 「用这张照片生成一段 5 秒视频：`C:\Users\30331\Desktop\扳手.jpg`，文本：人物手持扳手面向镜头介绍……」
+- 「把刚生成的视频发布到抖音，标题 xxx，话题 AI短剧，立即发布」
 
 几点使用说明：
 
@@ -253,10 +264,9 @@ exercise/
 │   ├── browser/               # Agent → Worker HTTP 客户端
 │   ├── browser_worker/        # FastAPI + Playwright Worker（actions/session/diagnose）
 │   ├── config/                # 基础配置、Nacos AgentSpec/Prompt/MCP 读取与本地快照
-│   ├── graphs/video_pipeline/ # 短视频生成图
-│   ├── market/                # 市场服务（蝉妈妈、抖音详情、差评库、静态页面）
+│   ├── market/                # 市场服务（蝉妈妈、抖音详情、SQLite 差评库、静态页面）
 │   ├── middlewares/           # 人工确认、对话摘要等中间件
-│   ├── tools/                 # shop.py / market.py / media.py 及统一注册
+│   ├── tools/                 # shop.py / douyin_video.py / market.py / video_gen.py 及统一注册
 │   └── utils/                 # 模型创建、追踪包装、工具缓存
 ├── frontend/                  # Vue 3 + Vite + Naive UI 对话界面
 ├── deploy/
@@ -285,7 +295,7 @@ exercise/
 ## 注意事项与免责声明
 
 - 本项目通过 Playwright 操作你已授权的真实店铺后台与客服系统，**请仅用于自有或已获授权的店铺**，并遵守抖音电商 / 抖店 / 飞鸽相关平台规则；高频或不当操作可能触发平台风控。
-- **不要提交** `.env`、`.browser-profile`、本机会话文件（如 `~/.ecom_agent/chanmama-session.json`）、数据库连接串或任何密钥。
+- **不要提交** `.env`、`.browser-profile`、`var/` 生成产物、本机会话文件（如 `~/.ecom_agent/chanmama-session.json`、`~/.ecom_agent/reviews.sqlite3`）或任何密钥。
 - 平台页面结构可能随时调整导致选择器失效；Worker 会在失败时返回截图诊断信息，可按日志排查或更新对应页面动作。
 - 市场数据来自第三方平台，请合理使用并遵守数据来源方的使用条款；广告投放、价格、库存、退款等决策请以人工确认为准。
 

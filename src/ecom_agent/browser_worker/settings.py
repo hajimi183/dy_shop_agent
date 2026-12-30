@@ -47,20 +47,26 @@ class WorkerSettings(BaseSettingsWithEnv):
     im_knowledge_doc_url: str = (
         "https://im.jinritemai.com/pc_seller_v2/main/intelligent/subApp/knowledge-base/document-management"
     )
+    douyin_upload_url: str = "https://creator.douyin.com/creator-micro/content/upload"
+    douyin_manage_url: str = "https://creator.douyin.com/creator-micro/content/manage"
     profile_dir: Path = Path.home() / ".ecom_agent" / "browser-profile"
     qr_image_path: Path = Path("artifacts") / "login-qr.png"
+    douyin_qr_image_path: Path = Path("artifacts") / "douyin-creator-login-qr.png"
     # 登录二维码上传到阿里云 OSS；未配置时退回本地 file:// 地址（仅本机可用）
     oss_endpoint: str | None = None
     oss_bucket: str | None = None
     oss_access_key_id: str | None = None
     oss_access_key_secret: str | None = None
     oss_qr_object_key: str = "login-qr/latest.png"
+    oss_douyin_qr_object_key: str = "login-qr/douyin-creator.png"
     oss_qr_url_expires_seconds: int = 600
     channel: str | None = "msedge"
     headless: bool = False
     timeout_ms: int = 30_000
     slow_mo_ms: int = 0
     action_timeout_seconds: int = 150
+    # 视频上传与发布可能等待上传完成/平台转码，单独放宽超时
+    douyin_upload_timeout_seconds: int = 600
 
     model_config = {
         "env_prefix": "BROWSER_WORKER_",

@@ -7,11 +7,12 @@ import time
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
+from ecom_agent.security.token import verify_authorization
 from ecom_agent.market.analysis import analyze_hot_products
 from ecom_agent.market.chanmama import (
     DAY_TYPES,
@@ -63,7 +64,18 @@ class DetailRequest(BaseModel):
 
 class NegativeReviewRequest(BaseModel):
     keyword: str = Field(min_length=1, max_length=50)
-    count: int = Field(default=10, ge=1, le=30)
+    shops: int = Field(
+        default=3,
+        ge=1,
+        le=10,
+        description="按销量排序取前几家商家/商品，默认 3",
+    )
+    per_shop: int = Field(
+        default=10,
+        ge=1,
+        le=30,
+        description="每家商家采集前几条差评，默认 10",
+    )
     force_refresh: bool = False
 
 
@@ -104,6 +116,14 @@ def _error(code: str, message: str, status_code: int) -> JSONResponse:
         status_code=status_code,
         content={"ok": False, "code": code, "message": message},
     )
+
+
+def _require_user(authorization: str | None) -> str:
+    """差评等用户数据必须携带有效登录 JWT，返回用户 ID 字符串。"""
+    try:
+        return verify_authorization(authorization)
+    except Exception:  # noqa: BLE001 - 令牌无效统一 401
+        raise HTTPException(status_code=401, detail="未登录或登录已过期") from None
 
 
 @app.get("/api/session")
@@ -180,10 +200,13 @@ def api_hot_products_analysis(
 
 
 @app.get("/api/reviews/cached")
-def api_reviews_cached() -> Any:
-    """返回 PostgreSQL 中已缓存的关键词清单与汇总信息。"""
+def api_reviews_cached(
+    authorization: str | None = Header(default=None),
+) -> Any:
+    """返回当前用户已缓存的关键词清单与汇总信息。"""
+    user_id = _require_user(authorization)
     try:
-        searches = list_cached_searches()
+        searches = list_cached_searches(user_id)
         total_reviews = sum(int(item.get("review_count") or 0) for item in searches)
         return {
             "ok": True,
@@ -200,10 +223,19 @@ def api_reviews_stored(
     keyword: str = Query("", max_length=50),
     limit: int = Query(200, ge=1, le=500),
     offset: int = Query(0, ge=0),
+    shop_name: str = Query("", max_length=100),
+    authorization: str | None = Header(default=None),
 ) -> Any:
-    """只读回显数据库里某个关键词的差评记录，不触发 ADB 采集。"""
+    """只读回显当前用户某个关键词（可指定商家）的差评记录，不触发 ADB 采集。"""
+    user_id = _require_user(authorization)
     try:
-        return get_stored_reviews(keyword=keyword, limit=limit, offset=offset)
+        return get_stored_reviews(
+            user_id=user_id,
+            keyword=keyword,
+            limit=limit,
+            offset=offset,
+            shop_name=shop_name,
+        )
     except ReviewDatabaseError as exc:
         return _error("database_unavailable", str(exc), 503)
     except ValueError as exc:
@@ -211,13 +243,19 @@ def api_reviews_stored(
 
 
 @app.post("/api/reviews/negative")
-def api_negative_reviews(payload: NegativeReviewRequest) -> Any:
-    """差评采集：默认先查数据库缓存，命中直接返回；没有缓存或 force_refresh 才走 ADB 脚本。"""
+def api_negative_reviews(
+    payload: NegativeReviewRequest,
+    authorization: str | None = Header(default=None),
+) -> Any:
+    """差评采集：默认先查当前用户的数据库缓存，命中直接返回；否则走 ADB 脚本采集。"""
+    user_id = _require_user(authorization)
     try:
         return get_negative_reviews(
             keyword=payload.keyword,
-            count=payload.count,
+            shops=payload.shops,
+            per_shop=payload.per_shop,
             force_refresh=payload.force_refresh,
+            user_id=user_id,
         )
     except ValueError as exc:
         return _error("invalid_param", str(exc), 400)

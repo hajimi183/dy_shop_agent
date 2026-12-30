@@ -299,6 +299,48 @@ HUMAN_GATES: dict[str, HumanGate] = {
         fields=(_field("shop_id", "店铺 ID", description="省略时默认 default"),),
         confirm_arg=None,
     ),
+    "douyin_video_upload": HumanGate(
+        title="发布视频到抖音需要人工确认标题、视频链接与发布设置",
+        fields=(
+            _field("title", "作品标题", required=True, description="最多 30 个字符"),
+            _field(
+                "video_url",
+                "视频链接",
+                description="video_agent 生成的 OSS 视频链接，或可公开访问的 http/https 视频链接",
+            ),
+            _field(
+                "file_path",
+                "服务器本地视频路径（可选）",
+                description="仅服务器上已有视频文件时使用，普通用户无需填写",
+            ),
+            _field(
+                "description",
+                "作品简介/正文",
+                description="可选，将写入作品描述",
+            ),
+            _field(
+                "tags",
+                "话题标签",
+                type="array",
+                description='JSON 数组，如 ["AI短剧","好物推荐"]，不需要带 #',
+            ),
+            _field(
+                "publish_strategy",
+                "发布策略",
+                description="immediate=立即发布；scheduled=定时发布",
+            ),
+            _field(
+                "publish_time",
+                "定时发布时间",
+                description="格式 YYYY-MM-DD HH:MM，仅定时发布需要",
+            ),
+            _field(
+                "declaration",
+                "自主声明",
+                description="默认「内容由AI生成」；传空字符串表示不设置声明",
+            ),
+        ),
+    ),
 }
 
 

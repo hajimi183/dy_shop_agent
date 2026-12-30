@@ -4,7 +4,7 @@
 > 主 Agent 负责对话、选品决策与审批，子 Agent 分别负责「抖音商城商品自动化上下架（Playwright）」和「AI 短视频生产工作流」。
 > 行为资源（AgentSpec / Prompt / Skill / MCP / 业务配置）由 Nacos 管理，运行追踪、评测与告警由 Langfuse 承担。
 >
-> 本文只是设计稿，不包含可运行代码。
+> 本文只是早期设计稿，不包含可运行代码；当前实际实现（含 happywan 直接生成视频、SQLite 差评库、旧 `video_pipeline` 已移除）以 [README.md](README.md) 为准。
 
 ---
 

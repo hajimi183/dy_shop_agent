@@ -13,30 +13,41 @@ import {
   CircleX,
   Copy,
   Loader2,
+  LogOut,
   MessageSquareText,
   Package,
+  Pencil,
   Plus,
   RefreshCw,
   Server,
+  Shield,
   ShoppingBag,
   Sparkles,
   Square,
+  Trash2,
   TriangleAlert,
   Truck,
   Wrench,
   X,
 } from "lucide-vue-next";
 
+import AdminPanel from "./components/AdminPanel.vue";
+import AuthView from "./components/AuthView.vue";
 import InterruptWizard from "./components/InterruptWizard.vue";
 import QrLoginCard from "./components/QrLoginCard.vue";
 import {
   createThread,
   DEFAULT_BASE_URL,
+  deleteThread,
   getThreadState,
   searchAssistants,
+  searchThreads,
   streamRun,
+  updateThread,
 } from "./api.js";
 import { extractLoginQrInfo } from "./qr.js";
+import { clearSession, setSession, token, user } from "./session.js";
+import { fetchMe } from "./portal.js";
 
 const md = new MarkdownIt({ html: false, linkify: true, breaks: true });
 
@@ -76,7 +87,7 @@ const ASSISTANT_META = {
   },
   video_agent: {
     title: "视频 Agent",
-    desc: "生成商品短视频",
+    desc: "短剧生产线 · 剧本/定妆照/分镜/成片确认",
     icon: Sparkles,
     tint: "amber",
   },
@@ -133,6 +144,12 @@ const processOverrides = ref({});
 const chatEl = ref(null);
 const composerEl = ref(null);
 let activeRunController = null;
+
+const threads = ref([]);
+const loadingThreads = ref(false);
+const showAdmin = ref(false);
+const renamingId = ref("");
+const renameDraft = ref("");
 
 const selectedAssistant = computed(
   () =>
@@ -514,17 +531,144 @@ function newThread() {
   statusText.value = "已新建会话";
 }
 
-async function copyThreadId() {
-  if (!threadId.value) return;
+function threadTitle(thread) {
+  const title = thread?.metadata?.title;
+  return typeof title === "string" && title.trim() ? title.trim() : "新会话";
+}
+
+function threadTime(thread) {
+  const raw = thread?.updated_at || thread?.created_at;
+  if (!raw) return "";
   try {
-    await navigator.clipboard.writeText(threadId.value);
-    copied.value = true;
-    setTimeout(() => {
-      copied.value = false;
-    }, 1500);
+    return new Date(raw).toLocaleString("zh-CN", {
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    });
   } catch {
-    // ignore
+    return "";
   }
+}
+
+async function loadThreads() {
+  if (!token.value) return;
+  loadingThreads.value = true;
+  try {
+    const list = await searchThreads(apiBaseUrl.value, { limit: 100 });
+    threads.value = Array.isArray(list) ? list : [];
+  } catch (err) {
+    if (token.value) {
+      errorText.value = `加载会话列表失败：${err.message || err}`;
+    }
+  } finally {
+    loadingThreads.value = false;
+  }
+}
+
+async function selectThread(thread) {
+  if (running.value || !thread?.thread_id) return;
+  if (thread.thread_id === threadId.value) return;
+  errorText.value = "";
+  statusText.value = "加载会话…";
+  try {
+    const state = await getThreadState(apiBaseUrl.value, thread.thread_id);
+    threadId.value = thread.thread_id;
+    messages.value = state?.values?.messages || [];
+    turnSummary.value = state?.values?.turn_summary || [];
+    processOverrides.value = {};
+    pendingInterrupt.value =
+      Array.isArray(state?.interrupts) && state.interrupts.length
+        ? state.interrupts[0]
+        : null;
+    dismissedQrUrl.value = "";
+    const assistantFromMeta = thread?.metadata?.assistant_id;
+    if (
+      assistantFromMeta &&
+      assistants.value.some((item) => item.assistant_id === assistantFromMeta)
+    ) {
+      selectedAssistantId.value = assistantFromMeta;
+    }
+    statusText.value = pendingInterrupt.value ? "等待人工确认" : "就绪";
+  } catch (err) {
+    errorText.value = `加载会话失败：${err.message || err}`;
+    statusText.value = "请求失败";
+  }
+}
+
+function startRename(thread) {
+  if (running.value) return;
+  renamingId.value = thread.thread_id;
+  renameDraft.value = threadTitle(thread);
+  nextTick(() => {
+    const input = document.querySelector(".thread-rename-input");
+    input?.focus();
+    input?.select();
+  });
+}
+
+function cancelRename() {
+  renamingId.value = "";
+  renameDraft.value = "";
+}
+
+async function commitRename(thread) {
+  if (renamingId.value !== thread.thread_id) return;
+  const next = renameDraft.value.trim().slice(0, 50);
+  cancelRename();
+  if (!next || next === threadTitle(thread)) return;
+  try {
+    await updateThread(apiBaseUrl.value, thread.thread_id, {
+      metadata: { title: next },
+    });
+    await loadThreads();
+  } catch (err) {
+    errorText.value = `重命名失败：${err.message || err}`;
+  }
+}
+
+async function removeThread(thread) {
+  if (running.value || !thread?.thread_id) return;
+  if (!window.confirm(`确定删除会话「${threadTitle(thread)}」吗？`)) return;
+  try {
+    await deleteThread(apiBaseUrl.value, thread.thread_id);
+    if (threadId.value === thread.thread_id) {
+      newThread();
+    }
+    await loadThreads();
+  } catch (err) {
+    errorText.value = `删除会话失败：${err.message || err}`;
+  }
+}
+
+function logout() {
+  activeRunController?.abort();
+  clearSession();
+  assistants.value = [];
+  threads.value = [];
+  messages.value = [];
+  turnSummary.value = [];
+  threadId.value = "";
+  pendingInterrupt.value = null;
+  errorText.value = "";
+  showAdmin.value = false;
+}
+
+async function bootstrap() {
+  if (!token.value) return;
+  try {
+    const me = await fetchMe();
+    setSession(token.value, me);
+  } catch {
+    if (!token.value) return;
+  }
+  loadAssistants();
+  loadThreads();
+}
+
+async function onAuthed() {
+  await bootstrap();
 }
 
 function useSuggestion(text) {
@@ -661,8 +805,14 @@ async function sendMessage(text) {
   statusText.value = "创建会话…";
   try {
     if (!threadId.value) {
-      const thread = await createThread(apiBaseUrl.value);
+      const thread = await createThread(apiBaseUrl.value, {
+        metadata: {
+          title: content.slice(0, 30),
+          assistant_id: selectedAssistantId.value,
+        },
+      });
       threadId.value = thread.thread_id;
+      loadThreads();
     }
     messages.value = [
       ...messages.value,
@@ -681,6 +831,7 @@ async function sendMessage(text) {
     }
   } finally {
     running.value = false;
+    if (token.value) loadThreads();
   }
 }
 
@@ -736,7 +887,7 @@ function scrollToBottom() {
 watch([messages, running, pendingInterrupt], scrollToBottom, { deep: true });
 
 onMounted(() => {
-  loadAssistants();
+  bootstrap();
 });
 
 onBeforeUnmount(() => {
@@ -746,7 +897,8 @@ onBeforeUnmount(() => {
 
 <template>
   <n-config-provider :theme-overrides="themeOverrides" abstract>
-    <div class="app">
+    <AuthView v-if="!token" @authed="onAuthed" />
+    <div v-else class="app">
       <!-- 左侧栏 -->
       <aside class="sidebar">
         <div class="brand">
@@ -756,6 +908,34 @@ onBeforeUnmount(() => {
           <div class="brand-text">
             <div class="brand-name">抖店 Agent</div>
             <div class="brand-sub">Douyin Shop Console</div>
+          </div>
+        </div>
+
+        <div class="account-box">
+          <div class="account-row">
+            <span class="account-avatar">{{ (user?.username || "U").slice(0, 1).toUpperCase() }}</span>
+            <span class="account-name">{{ user?.username || "未登录" }}</span>
+            <span v-if="user?.role === 'admin'" class="account-role">管理员</span>
+            <button
+              v-if="user?.role === 'admin'"
+              type="button"
+              class="icon-ghost account-action"
+              title="用户与邀请码管理"
+              @click="showAdmin = true"
+            >
+              <Shield :size="15" />
+            </button>
+            <button
+              type="button"
+              class="icon-ghost account-action"
+              title="退出登录"
+              @click="logout"
+            >
+              <LogOut :size="15" />
+            </button>
+          </div>
+          <div class="account-tip">
+            登录态在对话中按需获取二维码，扫码后自动绑定当前账号。
           </div>
         </div>
 
@@ -772,6 +952,71 @@ onBeforeUnmount(() => {
           </template>
           新建会话
         </n-button>
+
+        <div class="side-section">
+          <div class="side-label side-label-row">
+            <span>会话记录</span>
+            <button
+              type="button"
+              class="link-btn"
+              :disabled="loadingThreads || running"
+              @click="loadThreads"
+            >
+              <RefreshCw :size="12" :class="{ spin: loadingThreads }" />
+              刷新
+            </button>
+          </div>
+          <div class="thread-list">
+            <div
+              v-for="item in threads"
+              :key="item.thread_id"
+              class="thread-item"
+              :class="{ active: item.thread_id === threadId, disabled: running }"
+              @click="selectThread(item)"
+            >
+              <template v-if="renamingId === item.thread_id">
+                <input
+                  v-model="renameDraft"
+                  class="thread-rename-input"
+                  maxlength="50"
+                  @click.stop
+                  @keydown.enter.prevent="commitRename(item)"
+                  @keydown.esc.prevent="cancelRename"
+                  @blur="commitRename(item)"
+                />
+              </template>
+              <template v-else>
+                <div class="thread-item-main">
+                  <span class="thread-item-title">{{ threadTitle(item) }}</span>
+                  <span class="thread-item-time">{{ threadTime(item) }}</span>
+                </div>
+                <div class="thread-item-actions" @click.stop>
+                  <button
+                    type="button"
+                    class="icon-ghost"
+                    title="重命名"
+                    :disabled="running"
+                    @click="startRename(item)"
+                  >
+                    <Pencil :size="13" />
+                  </button>
+                  <button
+                    type="button"
+                    class="icon-ghost danger"
+                    title="删除会话"
+                    :disabled="running"
+                    @click="removeThread(item)"
+                  >
+                    <Trash2 :size="13" />
+                  </button>
+                </div>
+              </template>
+            </div>
+            <div v-if="!threads.length" class="assistant-empty">
+              {{ loadingThreads ? "加载中…" : "暂无历史会话" }}
+            </div>
+          </div>
+        </div>
 
         <div class="side-section">
           <div class="side-label">选择助手</div>
@@ -849,21 +1094,6 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="sidebar-spacer"></div>
-
-        <div v-if="threadId" class="side-footer">
-          <div class="side-label">当前会话</div>
-          <div class="thread-chip" :title="threadId">
-            <span class="thread-id-text">{{ threadId }}</span>
-            <button
-              type="button"
-              class="icon-ghost"
-              title="复制 thread_id"
-              @click="copyThreadId"
-            >
-              <component :is="copied ? Check : Copy" :size="14" />
-            </button>
-          </div>
-        </div>
       </aside>
 
       <!-- 主区域 -->
@@ -1199,5 +1429,140 @@ onBeforeUnmount(() => {
         @resolve="handleInterruptResolve"
       />
     </div>
+
+    <AdminPanel v-if="showAdmin" @close="showAdmin = false" />
   </n-config-provider>
 </template>
+
+<style scoped>
+.account-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(79, 70, 229, 0.06);
+  border: 1px solid rgba(99, 102, 241, 0.14);
+  margin-bottom: 4px;
+}
+.account-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.account-avatar {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #6366f1, #4f46e5);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.account-name {
+  flex: 1;
+  font-size: 13px;
+  font-weight: 600;
+  color: #1e293b;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.account-role {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #e0e7ff;
+  color: #3730a3;
+}
+.account-action {
+  color: #64748b;
+}
+.account-tip {
+  font-size: 11px;
+  color: #64748b;
+  line-height: 1.5;
+}
+.side-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.thread-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 200px;
+  overflow-y: auto;
+}
+.thread-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 7px 8px;
+  border-radius: 9px;
+  cursor: pointer;
+  border: 1px solid transparent;
+}
+.thread-item:hover {
+  background: #f1f5f9;
+}
+.thread-item.active {
+  background: #eef2ff;
+  border-color: rgba(99, 102, 241, 0.25);
+}
+.thread-item.disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+.thread-item-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.thread-item-title {
+  font-size: 12.5px;
+  color: #334155;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.thread-item-time {
+  font-size: 10.5px;
+  color: #94a3b8;
+}
+.thread-item-actions {
+  display: flex;
+  gap: 2px;
+  opacity: 0;
+}
+.thread-item:hover .thread-item-actions,
+.thread-item.active .thread-item-actions {
+  opacity: 1;
+}
+.thread-item-actions .icon-ghost {
+  border: none;
+  background: transparent;
+  color: #64748b;
+  cursor: pointer;
+  padding: 2px;
+  border-radius: 4px;
+}
+.thread-item-actions .icon-ghost.danger:hover {
+  color: #dc2626;
+}
+.thread-rename-input {
+  width: 100%;
+  height: 26px;
+  border: 1px solid #6366f1;
+  border-radius: 6px;
+  padding: 0 6px;
+  font-size: 12.5px;
+  outline: none;
+}
+</style>

@@ -1,0 +1,106 @@
+name: ecom-agent
+
+services:
+  agent:
+    build:
+      context: .
+      dockerfile: deploy/docker/Dockerfile.app
+    image: ecom-agent-app:latest
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      TZ: Asia/Shanghai
+      BROWSER_WORKER_URL: http://worker:8931
+      CHANMAMA_SERVICE_URL: http://market:8932
+      CHANMAMA_SESSION_FILE: /data/chanmama-session.json
+    command:
+      - sh
+      - -c
+      - >-
+        langgraph dev --no-browser --no-reload --allow-blocking
+        --host 0.0.0.0 --port 2024
+    volumes:
+      - ./.env:/app/.env:ro
+      - ./data:/data
+    expose:
+      - "2024"
+    depends_on:
+      worker:
+        condition: service_healthy
+      market:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:2024/ok"]
+      interval: 30s
+      timeout: 5s
+      retries: 10
+      start_period: 40s
+
+  worker:
+    image: ecom-agent-app:latest
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      TZ: Asia/Shanghai
+      BROWSER_WORKER_HOST: 0.0.0.0
+      BROWSER_WORKER_PORT: "8931"
+      BROWSER_WORKER_CHANNEL: ""
+      BROWSER_WORKER_HEADLESS: "true"
+      BROWSER_WORKER_PROFILE_DIR: /data/browser-profile
+      BROWSER_WORKER_QR_IMAGE_PATH: /data/login-qr.png
+    command: ["python", "-m", "ecom_agent.browser_worker"]
+    volumes:
+      - ./data:/data
+      - ./.env:/app/.env:ro
+    shm_size: "2gb"
+    expose:
+      - "8931"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8931/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  market:
+    image: ecom-agent-app:latest
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      TZ: Asia/Shanghai
+      CHANMAMA_SERVICE_HOST: 0.0.0.0
+      CHANMAMA_SERVICE_PORT: "8932"
+      DOUYIN_REVIEWS_SQLITE_PATH: /data/reviews.sqlite3
+      CHANMAMA_SESSION_FILE: /data/chanmama-session.json
+    command: ["python", "-m", "ecom_agent.market.app"]
+    volumes:
+      - ./data:/data
+      - ./.env:/app/.env:ro
+    expose:
+      - "8932"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8932/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  frontend:
+    build:
+      context: .
+      dockerfile: deploy/docker/Dockerfile.frontend
+    image: ecom-agent-frontend:latest
+    restart: unless-stopped
+    depends_on:
+      agent:
+        condition: service_healthy
+    ports:
+      - "80:80"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/nginx-health"]
+      interval: 30s
+      timeout: 5s
+      retries: 5

@@ -8,4 +8,6 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 artifacts/
+var/
 langgraph-*.json
+*.sqlite3

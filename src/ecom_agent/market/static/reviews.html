@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>抖音热销差评库 · PostgreSQL 缓存</title>
+  <title>抖音多商家差评库 · SQLite 缓存</title>
   <link rel="icon" href="data:," />
   <style>
     :root {
@@ -278,7 +278,7 @@
     table {
       width: 100%;
       border-collapse: collapse;
-      min-width: 860px;
+      min-width: 1120px;
       font-size: 13px;
     }
     thead th {
@@ -299,6 +299,9 @@
     }
     tbody tr:last-child td { border-bottom: none; }
     tbody tr:hover td { background: #fafbfe; }
+    td.col-rank { width: 58px; color: var(--muted); white-space: nowrap; }
+    td.col-shop { width: 175px; min-width: 145px; color: var(--ink); font-weight: 600; }
+    td.col-shop .shop-title { margin-top: 3px; color: var(--muted); font-weight: 400; font-size: 11.5px; line-height: 1.4; word-break: break-word; }
     td.col-index { width: 52px; color: var(--muted); white-space: nowrap; }
     td.col-user { width: 105px; white-space: nowrap; color: var(--ink); font-weight: 600; }
     td.col-time { width: 105px; white-space: nowrap; color: var(--muted); }
@@ -332,8 +335,8 @@
   <div class="wrap">
     <header class="top">
       <div class="brand">
-        <h1>抖音热销差评库</h1>
-        <p>PostgreSQL 缓存 · 只读回显已采集的热销商品差评</p>
+        <h1>抖音多商家差评库</h1>
+        <p>SQLite 缓存 · 按销量排名保存多家商家的差评与商家名称</p>
       </div>
       <div class="top-actions">
         <a class="btn" href="/">选品查询</a>
@@ -376,7 +379,7 @@
             <div class="badges" id="currentBadges"></div>
           </div>
           <div class="toolbar">
-            <input id="reviewFilter" class="filter-input" placeholder="过滤用户名 / 规格 / 内容…" autocomplete="off" />
+            <input id="reviewFilter" class="filter-input" placeholder="过滤商家 / 用户名 / 规格 / 内容…" autocomplete="off" />
             <button class="btn small" id="exportBtn" type="button" disabled>导出当前 CSV</button>
           </div>
         </div>
@@ -385,7 +388,7 @@
         <div id="contentArea">
           <div class="empty">
             <strong>正在加载差评库…</strong>
-            连接 PostgreSQL 读取缓存数据
+            连接 SQLite 读取缓存数据
           </div>
         </div>
       </main>
@@ -398,6 +401,7 @@
       currentKeyword: "",
       reviews: [],
       meta: null,
+      shops: [],
       visibleReviews: [],
       loading: false,
     };
@@ -433,7 +437,7 @@
     function sourceLabel(source) {
       if (source === "adb_script") return "ADB 采集";
       if (source === "imported_existing_csv") return "已有 CSV 导入";
-      if (source === "postgresql") return "PostgreSQL";
+      if (source === "sqlite") return "SQLite";
       return source || "未知来源";
     }
 
@@ -492,7 +496,7 @@
                 <span class="kw-name">${escapeHtml(keyword)}</span>
                 <span class="kw-count">${Number(item.review_count || 0)} 条</span>
               </div>
-              <div class="kw-sub">${prettyTime(item.collected_at)} · ${escapeHtml(sourceLabel(item.source))}</div>
+              <div class="kw-sub">${Number(item.shop_count || 1)} 家商家 · ${prettyTime(item.collected_at)} · ${escapeHtml(sourceLabel(item.source))}</div>
             </button>`;
         })
         .join("");
@@ -510,13 +514,19 @@
         return;
       }
       const keyword = meta.keyword || state.currentKeyword;
+      const shopBadges = (state.shops || []).map((shop) => {
+        const name = shop.shop_name || "未记录商家（历史数据）";
+        return `<span class="badge">${escapeHtml(shop.shop_rank)}. ${escapeHtml(name)}（${Number(shop.review_count || 0)} 条）</span>`;
+      });
       el("currentTitle").textContent = `关键词：${keyword}`;
       el("currentScope").textContent = meta.product_scope || "抖音商城热销商品差评";
       el("currentBadges").innerHTML = [
         `<span class="badge primary">${state.reviews.length} / ${state.meta.review_count ?? state.reviews.length} 条</span>`,
-        `<span class="badge blue">PostgreSQL</span>`,
+        `<span class="badge primary">${state.shops.length || 1} 家商家</span>`,
+        `<span class="badge blue">SQLite</span>`,
         `<span class="badge">采集时间：${escapeHtml(prettyTime(meta.collected_at))}</span>`,
         `<span class="badge">来源：${escapeHtml(sourceLabel(meta.source))}</span>`,
+        ...shopBadges,
       ].join("");
     }
 
@@ -525,8 +535,10 @@
       const lower = query.toLowerCase();
       state.visibleReviews = state.reviews.filter((item) => {
         if (!lower) return true;
-        return [item.user, item.time, item.spec, item.content, item.views, item.useful]
-          .some((value) => String(value || "").toLowerCase().includes(lower));
+        return [
+          item.shop_rank, item.shop_name, item.product_title,
+          item.user, item.time, item.spec, item.content, item.views, item.useful,
+        ].some((value) => String(value || "").toLowerCase().includes(lower));
       });
 
       const note = el("resultNote");
@@ -557,8 +569,15 @@
       }
 
       const rows = state.visibleReviews
-        .map((item) => `
+        .map((item) => {
+          const shopName = item.shop_name || "未记录商家（历史数据）";
+          const productTitle = item.product_title
+            ? `<div class="shop-title">${highlight(item.product_title, query)}</div>`
+            : "";
+          return `
           <tr>
+            <td class="col-rank">${escapeHtml(item.shop_rank || 1)}</td>
+            <td class="col-shop">${highlight(shopName, query)}${productTitle}</td>
             <td class="col-index">${escapeHtml(item.index)}</td>
             <td class="col-user">${highlight(item.user, query)}</td>
             <td class="col-time">${highlight(prettyTime(item.time), query)}</td>
@@ -566,7 +585,8 @@
             <td class="col-content">${highlight(item.content, query)}</td>
             <td class="col-num">${highlight(item.views, query)}</td>
             <td class="col-num">${highlight(item.useful, query)}</td>
-          </tr>`)
+          </tr>`;
+        })
         .join("");
 
       el("contentArea").innerHTML = `
@@ -574,6 +594,8 @@
           <table>
             <thead>
               <tr>
+                <th>商家排名</th>
+                <th>商家名称 / 商品标题</th>
                 <th>#</th>
                 <th>用户名</th>
                 <th>时间</th>
@@ -596,12 +618,14 @@
       const area = el("contentArea");
       const oldHtml = area.innerHTML;
       try {
-        area.innerHTML = `<div class="empty"><strong>正在加载「${escapeHtml(keyword)}」的差评…</strong>从 PostgreSQL 读取</div>`;
+        area.innerHTML = `<div class="empty"><strong>正在加载「${escapeHtml(keyword)}」的差评…</strong>从 SQLite 读取</div>`;
         const params = new URLSearchParams({ keyword, limit: "500", offset: "0" });
         const payload = await fetchJson(`/api/reviews/stored?${params.toString()}`);
         state.reviews = payload.reviews || [];
+        state.shops = payload.shops || [];
         state.meta = payload.found ? payload.meta : null;
         if (!payload.found) {
+          state.shops = [];
           state.meta = {
             keyword,
             product_scope: "数据库中暂无该关键词的差评缓存",
@@ -635,6 +659,7 @@
           state.currentKeyword = "";
           state.meta = null;
           state.reviews = [];
+          state.shops = [];
           renderKeywordList();
           renderMeta();
           el("resultNote").textContent = "";
@@ -642,7 +667,7 @@
           el("contentArea").innerHTML = `
             <div class="empty">
               <strong>差评库暂无数据</strong>
-              让 Agent 分析某个关键词的热销商品差评后，采集结果会自动写入 PostgreSQL 并在此显示
+              让 Agent 分析某个关键词的热销商品差评后，采集结果会自动写入 SQLite 并在此显示
             </div>`;
           return;
         }
@@ -668,11 +693,17 @@
     function exportCsv() {
       const rows = state.visibleReviews;
       if (!rows.length) return;
-      const header = ["序号", "用户名", "时间", "已购规格", "评价内容", "浏览", "有用"];
+      const header = [
+        "商品排名", "商家名称", "商品标题",
+        "序号", "用户名", "时间", "已购规格", "评价内容", "浏览", "有用",
+      ];
       const csvCell = (value) => `"${String(value ?? "").replaceAll('"', '""')}"`;
       const lines = [
         header.map(csvCell).join(","),
         ...rows.map((item) => [
+          item.shop_rank || 1,
+          item.shop_name || "",
+          item.product_title || "",
           item.index,
           item.user,
           item.time,
@@ -685,7 +716,7 @@
       const blob = new Blob(["\ufeff" + lines.join("\r\n")], { type: "text/csv;charset=utf-8" });
       const link = document.createElement("a");
       link.href = URL.createObjectURL(blob);
-      link.download = `抖音商城_${state.currentKeyword}_差评_${rows.length}条.csv`;
+      link.download = `抖音商城_${state.currentKeyword}_多商家差评_${rows.length}条.csv`;
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
