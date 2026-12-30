@@ -13,13 +13,14 @@
 
 ## 核心亮点
 
+- **多用户账号与数据隔离**：门户服务 `8933` 提供管理员建号、邀请码注册、登录签发 JWT；Agent Server 校验 JWT 并按 `metadata.owner` 隔离会话历史；市场服务差评按用户隔离；Browser Worker 按用户维护独立、加密存储的浏览器上下文；Langfuse trace 自动写入 `user_id`。
 - **自然语言操作店铺**：商品查询 / 创建 / 编辑 / 发布 / 上下架、类目属性补全、订单查询与发货、售后查询与同意退款、优惠券与联盟状态查询。
 - **飞鸽 IM 与知识库**：会话与消息读取、消息回复、商品知识库通用属性写入、问答知识文档（xlsx 等）上传解析。
 - **多 Agent 编排**：基于 Deep Agents 的 `main_agent` 调度 `douyin_shop_agent`、`market_analysis_agent`、`video_agent`，职责清晰、可独立扩展。
-- **浏览器 Worker（Playwright）**：持久化浏览器登录态，同一个上下文里串行完成抖店 / 飞鸽 / 抖音创作者中心操作；动作失败时自动截图 + 视觉诊断，回传给模型自纠错。
+- **浏览器 Worker（Playwright）**：按当前用户（`context_key=u_<user_id>`）从加密存储加载 / 回写 Playwright `storage_state`，每个用户拥有独立浏览器上下文；在同一个上下文里串行完成抖店 / 飞鸽 / 抖音创作者中心操作；动作失败时自动截图 + 视觉诊断，回传给模型自纠错。
 - **人工确认中间件**：LangGraph `interrupt / resume` 实现表单式人工确认，可展示动态提示、逐字段修改参数，确认后才真正执行。
 - **市场洞察闭环**：蝉妈妈热销榜选品、抖音商品详情与商城差评库（SQLite 本地缓存 + 手机 ADB 采集），自带选品页 `/` 与差评库页 `/reviews`。
-- **视频生成与发布**：`video_agent` 直接调用阿里云百炼 happywan，一段文本 + 一张照片生成带原生人声的视频并直传阿里云 OSS；`douyin_shop_agent` 负责扫码登录创作者中心并上传发布抖音。
+- **视频生成与发布**：`video_agent` 直接调用阿里云百炼 happywan，一段文本 + 一张照片生成带原生人声的视频并直传阿里云 OSS；`douyin_shop_agent` 负责扫码登录创作者中心，并通过 `video_url` 下载远程视频后上传发布抖音（不再要求用户提供本地路径）。
 - **配置化 Agent 资源**：AgentSpec、Prompt、MCP 配置可托管在 Nacos，但 Nacos 是可选的：不可用或留空时自动读取仓库内置快照 `default_agentspecs.json`。
 - **可观测**：Langfuse 追踪与评测（可选），前端 SSE 流式展示执行过程与工具调用。
 
@@ -27,17 +28,22 @@
 
 ```mermaid
 flowchart LR
-  U[用户] --> FE["Vue 3 前端<br/>127.0.0.1:5173"]
-  FE -->|"LangGraph API / SSE"| AG["Agent Server 2024<br/>main_agent"]
+  U[用户] --> FE["Vue 3 前端<br/>127.0.0.1:5173<br/>登录 / 邀请码注册 / 管理员面板"]
+  FE -->|"登录 / 注册 / 管理 API"| PT["门户服务 8933<br/>账号 + JWT 签发"]
+  FE -->|"Bearer JWT · LangGraph API / SSE"| AG["Agent Server 2024<br/>JWT 验签 + owner 隔离"]
+  PT -.->|共享 AUTH_TOKEN_SECRET 签发/校验 JWT| AG
+  PT -.-> MS
+  PT --> PG[("PostgreSQL 5432<br/>用户 / 邀请码 / 加密浏览器上下文")]
   AG --> SA["douyin_shop_agent<br/>34 个抖店 / 飞鸽 / 抖音上传工具"]
   AG --> MA["market_analysis_agent<br/>选品与差评分析"]
   AG --> VA["video_agent<br/>happywan 文本 + 图片生成视频"]
   AG -.-> NACOS[("Nacos 8848（可选）<br/>AgentSpec / Prompt / MCP")]
-  AG -.-> LF[("Langfuse（可选）<br/>追踪与评测")]
+  AG -.-> LF[("Langfuse（可选）<br/>trace 自动打 user_id")]
   AG --> SNAP["内置快照 default_agentspecs.json"]
-  SA --> WK["Browser Worker 8931<br/>Playwright 持久化会话"]
+  SA --> WK["Browser Worker 8931<br/>按用户加载/回写加密 storage_state"]
+  WK --> PG
   WK --> DY["抖店后台 / 飞鸽 IM / 飞鸽知识库 / 抖音创作者中心"]
-  MA --> MS["市场分析服务 8932"]
+  MA --> MS["市场分析服务 8932<br/>JWT 验签 + 差评按用户隔离"]
   MS --> CM["蝉妈妈 / 抖音详情"]
   MS --> SQ[("SQLite 差评库<br/>~/.ecom_agent/reviews.sqlite3")]
   VA --> OSS[("阿里云 OSS<br/>输入图片 + 生成视频")]
@@ -46,14 +52,28 @@ flowchart LR
 
 | 服务 | 默认地址 | 说明 |
 | --- | --- | --- |
-| 前端 | `http://127.0.0.1:5173` | Vue 3 对话界面、人工确认表单、二维码登录卡片 |
-| Agent Server | `http://127.0.0.1:2024` | LangGraph dev，提供 `main_agent` 及子 Agent/图 |
-| Browser Worker | `http://127.0.0.1:8931` | FastAPI + Playwright，负责所有页面自动化动作 |
-| 市场分析服务 | `http://127.0.0.1:8932` | 蝉妈妈选品与抖音差评库接口及展示页 |
+| 前端 | `http://127.0.0.1:5173` | Vue 3 登录/注册、管理员面板、对话界面、人工确认表单、二维码登录卡片、会话列表 |
+| 门户服务 | `http://127.0.0.1:8933` | FastAPI，负责账号/邀请码、登录签发 JWT、加密浏览器上下文存取 |
+| Agent Server | `http://127.0.0.1:2024` | LangGraph dev，JWT 鉴权，提供 `main_agent` 及子 Agent/图 |
+| Browser Worker | `http://127.0.0.1:8931` | FastAPI + Playwright，按用户隔离浏览器上下文并执行页面自动化动作 |
+| 市场分析服务 | `http://127.0.0.1:8932` | 蝉妈妈选品与抖音差评库接口及展示页，JWT 鉴权、差评按用户隔离 |
+| PostgreSQL | `127.0.0.1:5432` | 用户、邀请码、加密浏览器上下文存储（库名 `ecom_reviews`） |
 | Nacos | `http://127.0.0.1:8848` | 可选配置中心（控制台默认 `8080`）；不用时自动读内置快照 |
-| Langfuse | `http://127.0.0.1:3000` | 可选，链路追踪与评测 |
+| Langfuse | `http://127.0.0.1:3000` | 可选，链路追踪与评测（trace 自动带 user_id） |
 
 ## 功能一览
+
+### 0. 用户系统与多用户隔离
+
+| 层次 | 能力 |
+| --- | --- |
+| 门户服务（8933） | 账号 + PBKDF2 密码哈希；管理员建号、生成/查看邀请码；新用户凭邀请码注册；登录签发 JWT（HS256，默认 7 天有效）；首次启动按 `PORTAL_ADMIN_USERNAME` / `PORTAL_ADMIN_PASSWORD` 自动创建管理员 |
+| Agent Server（2024） | `ecom_agent.security.auth:auth` 校验 `Authorization: Bearer <JWT>`，无/错 token 返回 401；Thread 创建时自动写入 `metadata.owner = identity`，列表/查询/重命名/删除只允许本人；Assistant 作为共享资源放行；Langfuse trace 自动记录 `user_id` |
+| 浏览器上下文 | 每个用户在 PostgreSQL `portal_browser_states` 中保存一份 AES-GCM 加密的 Playwright `storage_state`；Worker 按 `context_key = u_<user_id>` 加载、动作结束后按版本条件回写；Agent 工具从运行时身份自动推导当前用户，无需逐个改造工具。登录态通过对话内扫码工具（`shop_login` / `douyin_creator_login`）获取 |
+| 市场服务（8932） | `/api/reviews/*` 同样校验 JWT，差评表带 `user_id`，每个用户只能查询/写入自己的差评（历史无主数据默认归属管理员） |
+| 前端 | 未登录显示登录/邀请码注册页；管理员可进入「用户与邀请码管理」；侧边栏会话列表支持切换、重命名、删除（运行中禁用切换）；所有 LangGraph 与门户请求自动携带 Bearer token；Vite 以 `/portal-api` 代理门户服务避免跨域 |
+
+> 管理员初始账号在 `.env` 的 `PORTAL_ADMIN_USERNAME` / `PORTAL_ADMIN_PASSWORD` 配置；后续账号可由管理员直接创建或发放邀请码注册。
 
 ### 1. 抖店运营与抖音视频发布（`douyin_shop_agent`，34 个工具）
 
@@ -84,6 +104,7 @@ flowchart LR
 - `video_agent` 只挂载 `happywan_generate_video`：直接调用阿里云百炼 happywan，输入一段文本 + 一张照片（本地路径或图片 URL）即可生成带原生人声的视频；`duration` 支持 2~45 秒，默认读 `DASHSCOPE_I2V_DURATION`。
 - 本地照片会先自动上传到阿里云 OSS 换取 URL；生成后的视频在内存中直传 OSS，不落本地磁盘，工具返回 `video_url`（默认 7 天签名链接）与 `object_key`。
 - 发布到抖音时由主 Agent 转交 `douyin_shop_agent`：未登录创作者中心时先调用 `douyin_creator_login` 返回扫码二维码，登录后 `douyin_video_upload` 上传并发布（需人工确认弹窗确认，支持立即/定时发布）。
+- **线上部署视频来源**：`douyin_video_upload` 支持 `video_url`（happywan 返回的 OSS 链接或任意可访问的 http/https 视频链接），Worker 会先下载远程视频到临时目录再上传；提示词与人工确认弹窗已改为视频链接优先，不会向用户索要本地视频路径（`file_path` 仅保留兼容服务器本地已有文件的场景）。
 
 ### 4. 人工确认（Human-in-the-loop）
 
@@ -101,6 +122,7 @@ flowchart LR
 - Python **3.13.11** + [uv](https://docs.astral.sh/uv/)（或自行使用 `.venv` + pip）
 - Node.js 18+ / npm（仅构建/开发前端需要）
 - Nacos / Langfuse：**可选**，不部署也能运行（自动使用仓库内置快照）
+- PostgreSQL 16（或兼容版本）：门户服务与多用户浏览器上下文必需
 - 可选组件：
   - SQLite：差评库缓存（Python 内置，无需额外安装）
   - ADB + 开启 USB 调试的安卓手机：抖音商城差评自动采集（只在运行市场服务的机器需要）
@@ -123,10 +145,21 @@ Set-Location ..
 
 ```powershell
 Copy-Item .env.example .env
-# 编辑 .env，至少填写对话模型、百炼与 OSS 配置：
+# 编辑 .env，至少填写对话模型、百炼、OSS 与用户系统配置：
 # OPENAI_API_KEY / OPENAI_BASE_URL / OPENAI_DEFAULT_MODEL
 # DASHSCOPE_API_KEY / BROWSER_WORKER_OSS_*
+# AUTH_TOKEN_SECRET / PORTAL_STATE_SECRET / PORTAL_ADMIN_PASSWORD / PORTAL_DATABASE_URL
 ```
+
+启动 PostgreSQL（如已有 PostgreSQL 实例则只需建好库并保证 `PORTAL_DATABASE_URL` 指向它）：
+
+```powershell
+docker run -d --name ecom-reviews-postgres `
+  -e POSTGRES_USER=ecom -e POSTGRES_PASSWORD=ecom_reviews_local -e POSTGRES_DB=ecom_reviews `
+  -p 5432:5432 postgres:16
+```
+
+门户服务启动时会自动创建 `portal_users`、`portal_invite_codes`、`portal_sessions`、`portal_browser_states` 等表，并按环境变量创建管理员账号。
 
 如需同时使用 Langfuse + Nacos 的 Docker Compose：
 
@@ -147,6 +180,7 @@ Copy-Item deploy/langfuse/.env.example deploy/langfuse/.env
 | 视频模型 | `DASHSCOPE_API_KEY`、`DASHSCOPE_I2V_RESOLUTION`、`DASHSCOPE_I2V_DURATION`、`HAPPYWAN_VIDEO_URL_EXPIRES_SECONDS` | happywan 生成视频与输出链接有效期 |
 | 市场服务 | `CHANMAMA_SERVICE_URL`、`CHANMAMA_SESSION_FILE`、`MARKET_BROWSER_CHANNEL` | 市场服务地址、蝉妈妈登录态、详情页浏览器通道 |
 | 差评库 | `DOUYIN_REVIEWS_SQLITE_PATH`、`DOUYIN_REVIEW_OUTPUT_DIR` | SQLite 文件路径（默认 `~/.ecom_agent/reviews.sqlite3`）与采集 CSV 目录 |
+| 用户系统 / 门户 | `AUTH_TOKEN_SECRET`、`PORTAL_DATABASE_URL`、`PORTAL_STATE_SECRET`、`PORTAL_ADMIN_USERNAME`、`PORTAL_ADMIN_PASSWORD`、`PORTAL_PORT`、`PORTAL_TOKEN_TTL_DAYS`、`PORTAL_BIND_HEADLESS` | `AUTH_TOKEN_SECRET`（≥32 字节随机串）由门户、Agent Server、市场服务共用；`PORTAL_STATE_SECRET` 加密用户浏览器上下文；管理员账号首次启动自动创建；`PORTAL_DATABASE_URL` 默认回退到 `DOUYIN_REVIEWS_DATABASE_URL` |
 
 ### 3. 启动 Nacos 并发布 Agent 配置（可选）
 
@@ -167,9 +201,17 @@ uv run python deploy/nacos/bootstrap_nacos.py
 
 > **Windows 系统代理提示**：若开启了系统代理，`httpx` 可能把 `127.0.0.1` 请求也转发给代理导致 502/超时。请将 `127.0.0.1;localhost` 加入系统代理绕过列表，或为相关脚本设置 `NO_PROXY=127.0.0.1,localhost`。
 
-### 4. 依次启动四个服务
+### 4. 依次启动五个服务
 
-**终端 1 · Browser Worker（8931）**
+**终端 1 · 门户服务（8933）**
+
+```powershell
+uv run python -m ecom_agent.portal.app
+```
+
+首次启动会自动建表并根据 `.env` 创建管理员账号。健康检查：`curl.exe -sS http://127.0.0.1:8933/api/health`。
+
+**终端 2 · Browser Worker（8931）**
 
 ```powershell
 $env:BROWSER_WORKER_PROFILE_DIR="$PWD\.browser-profile"
@@ -182,15 +224,15 @@ $env:BROWSER_WORKER_PROFILE_DIR="$PWD\.browser-profile"
 curl.exe -sS http://127.0.0.1:8931/health
 ```
 
-**终端 2 · Agent Server（2024）**
+**终端 3 · Agent Server（2024）**
 
 ```powershell
 uv run langgraph dev --no-browser
 ```
 
-可用图定义见 [`langgraph.json`](langgraph.json)：`main_agent`、`douyin_shop_agent`、`market_analysis_agent`、`video_agent`。
+可用图定义见 [`langgraph.json`](langgraph.json)：`main_agent`、`douyin_shop_agent`、`market_analysis_agent`、`video_agent`；已启用 JWT 鉴权（`ecom_agent.security.auth:auth`），未带有效 Bearer token 的请求返回 401。
 
-**终端 3 · 市场分析服务（8932）**
+**终端 4 · 市场分析服务（8932）**
 
 ```powershell
 # 首次使用蝉妈妈前，人工扫码登录并保存本机会话（~/.ecom_agent/chanmama-session.json）
@@ -206,21 +248,22 @@ uv run python -m ecom_agent.market.app
 python deploy/douyin_mall_reviews.py 扳手 --shops 3 --per-shop 10
 ```
 
-**终端 4 · 前端（5173）**
+**终端 5 · 前端（5173）**
 
 ```powershell
 Set-Location frontend
 npm run dev
 ```
 
-打开 `http://127.0.0.1:5173` 即可对话。
+打开 `http://127.0.0.1:5173`，先使用 `.env` 中的管理员账号登录（或使用管理员创建的账号/邀请码注册），再进入对话。登录后所有请求自动携带 Bearer token；会话列表按当前账号隔离。
 
 ### 5. 快速验证
 
 ```powershell
-curl.exe -sS http://127.0.0.1:8931/health   # Worker
-curl.exe -sS http://127.0.0.1:2024/ok       # Agent Server
-curl.exe -sS http://127.0.0.1:8932/health   # 市场服务
+curl.exe -sS http://127.0.0.1:8933/api/health   # 门户服务
+curl.exe -sS http://127.0.0.1:8931/health       # Worker
+curl.exe -sS http://127.0.0.1:2024/ok           # Agent Server
+curl.exe -sS http://127.0.0.1:8932/health       # 市场服务
 ```
 
 ## 使用示例
@@ -266,9 +309,11 @@ exercise/
 │   ├── config/                # 基础配置、Nacos AgentSpec/Prompt/MCP 读取与本地快照
 │   ├── market/                # 市场服务（蝉妈妈、抖音详情、SQLite 差评库、静态页面）
 │   ├── middlewares/           # 人工确认、对话摘要等中间件
+│   ├── portal/                # 门户服务：账号/邀请码、JWT、加密浏览器上下文、扫码绑定接口
+│   ├── security/              # 共享 JWT 签发/校验与 LangGraph Agent Server 鉴权
 │   ├── tools/                 # shop.py / douyin_video.py / market.py / video_gen.py 及统一注册
 │   └── utils/                 # 模型创建、追踪包装、工具缓存
-├── frontend/                  # Vue 3 + Vite + Naive UI 对话界面
+├── frontend/                  # Vue 3 + Vite + Naive UI 对话界面（登录/注册/管理员面板/会话列表）
 ├── deploy/
 │   ├── langfuse/              # Langfuse + Nacos 等 Docker Compose 与 .env.example
 │   ├── nacos/                 # Nacos AgentSpec 幂等自举脚本
@@ -277,7 +322,8 @@ exercise/
 ├── docs/                      # 阶段进展与设计记录
 ├── 电商Agent架构设计.md       # 整体架构设计说明
 ├── 项目开发规范与模板速查.md  # 开发规范与代码模板
-├── langgraph.json             # LangGraph 图定义
+├── docker-compose.yml         # 容器化部署示例（agent / worker / market / frontend）
+├── langgraph.json             # LangGraph 图定义与 JWT 鉴权配置
 ├── pyproject.toml / uv.lock   # Python 依赖
 └── .env.example               # 环境变量示例
 ```
@@ -289,13 +335,15 @@ exercise/
 - [ ] 竞品对比诊断
 - [ ] 飞鸽知识库通用属性 / 文档的列表、修改与删除工具
 - [ ] 更多抖店运营场景：评价管理、优惠券创建、达人合作等
-- [ ] 一键 Docker Compose 部署与云端部署脚本
+- [ ] 抖店开放平台 API 替换商品 / 订单 / 售后 / 优惠券等浏览器操作（仓库授权 OAuth + 失败回退 Worker）
+- [ ] 一键 Docker Compose 部署与云端部署脚本（含门户与 PostgreSQL 服务编排）
 - [ ] 自动化测试与 CI
 
 ## 注意事项与免责声明
 
 - 本项目通过 Playwright 操作你已授权的真实店铺后台与客服系统，**请仅用于自有或已获授权的店铺**，并遵守抖音电商 / 抖店 / 飞鸽相关平台规则；高频或不当操作可能触发平台风控。
-- **不要提交** `.env`、`.browser-profile`、`var/` 生成产物、本机会话文件（如 `~/.ecom_agent/chanmama-session.json`、`~/.ecom_agent/reviews.sqlite3`）或任何密钥。
+- **不要提交** `.env`、`.browser-profile`、`var/` 生成产物、本机会话文件（如 `~/.ecom_agent/chanmama-session.json`、`~/.ecom_agent/reviews.sqlite3`）、数据库文件或任何密钥（`AUTH_TOKEN_SECRET`、`PORTAL_STATE_SECRET`、`PORTAL_ADMIN_PASSWORD`、`DASHSCOPE_API_KEY` 等）。
+- 当前浏览器自动化登录采用**对话内扫码登录工具**（`shop_login` / `douyin_creator_login`），登录态按用户加密保存；平台风控（如刷脸/风险拦截）由平台判定，请遵守平台规则，避免高频、多账号或异常操作。
 - 平台页面结构可能随时调整导致选择器失效；Worker 会在失败时返回截图诊断信息，可按日志排查或更新对应页面动作。
 - 市场数据来自第三方平台，请合理使用并遵守数据来源方的使用条款；广告投放、价格、库存、退款等决策请以人工确认为准。
 
