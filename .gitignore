@@ -1,0 +1,35 @@
+# 依赖与构建产物
+web/node_modules/
+web/dist/
+ai-service/.venv/
+**/target/
+__pycache__/
+*.py[cod]
+
+# 运行时数据库与本地数据（首次启动会自动建表/初始化演示数据）
+backend/data/
+ai-service/data/
+*.db
+*.db-shm
+*.db-wal
+*.mv.db
+*.trace.db
+*.lock.db
+*.sqlite3
+
+# 截图与临时产物
+.screenshots/
+artifacts/
+var/
+
+# 本地配置与密钥
+.env
+.env.*
+!.env.example
+
+# IDE / 系统文件
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.log
